@@ -260,27 +260,40 @@ def _prepare_hours() -> set[int]:
     return found
 
 
-def _newer_than(rows, since: datetime | None):
-    """המיילים שהגיעו אחרי החותמת. ⚠️ זה מה שמונע הכנה מחדש."""
-    if since is None:
-        return list(rows)
-    return [item for item in rows if item.received_at > aware(since)]
+# כמה מיילים מקבלים עבודה בסבב אחד. ⚠️ **תקרה ולא "הכול"** — אותו
+# שיקול של ``ALERT_PER_RUN``: סבב אחד לא ייצר עשרות קריאות, והשאר
+# נתפסים בסבב הבא. הלולאה חוזרת כל 20 דקות, ולכן זה משהה ולא מוותר
+PREPARE_PER_RUN = 5
+
+
+def rubric(db: Session, triaged: list) -> list:
+    """המיילים שברובריקה «דורש מענה»: חשובים שההודעה האחרונה אינה ממני.
+
+    ⚠️⚠️ **עובדה ולא מודל** (הוכרע 26.11.2026). הסיווג שרץ על כותרת
+    ו-snippet סימן ``needs_reply`` על מייל אחד מתוך 23 מול התיבה
+    האמיתית, ורובריקה שנבנית עליו ריקה כמעט לגמרי.
+    """
+    important = [item.email for item in triaged if item.relevant]
+    pending = gmail.pending_on_you(db, important)
+    return [item for item in important if item.id in pending]
 
 
 def prepare_drafts(
     db: Session, triaged: list | None = None, moment: datetime | None = None
 ) -> tuple[int, int]:
-    """מכין מראש טיוטת משימה לכל מייל חדש, וטיוטות מענה בשעות שנקבעו.
+    """מכין מראש טיוטת משימה, פסק דין «דורש מענה», וניסוחי מענה.
 
-    ⚠️⚠️ **"טיוטה אחת לכל מייל, אי פעם" — זה מה שמגביל את העלות.**
-    מוכנות טיוטות רק למיילים שהגיעו אחרי החותמת שבמסד, והחותמת מתקדמת
-    בסוף כל סבב. הפעלה מחדש מוחקת את המטמון שבזיכרון אך לא את החותמת,
-    ולכן **אינה גוררת הכנה מחדש** — מייל ישן חוזר ללחיצה ידנית.
+    ⚠️⚠️ **"טיוטה אחת לכל מייל, אי פעם" — זה מה שמגביל את העלות, והוא
+    נאכף עכשיו בשורה במסד ולא בחותמת זמן.** עד 26.11.2026 המטמון היה
+    בזיכרון התהליך והחותמת במסד: כל פריסה מחקה את מה שהוכן, והחותמת
+    — ששרדה — דאגה שזה לא יוכן שוב לנצח. מול התיבה האמיתית נמדדה
+    **טיוטת מענה אחת ב-24 שעות**. השורה ב-``email_drafts`` היא גם מה
+    שמוכן וגם ההוכחה ששולם עליו, ולכן אין צורך בחותמת ואין נזק מפריסה.
 
-    ⚠️ **המענה יקר בהרבה מהמשימה** (‏Opus עם גוף המייל מול Haiku, פי
-    חמישים), ולכן הוא מוכן רק בשעות שנקבעו ורק למה שסומן ``needs_reply``.
+    ⚠️ **המענה יקר בהרבה** (‏Opus עם גוף המייל מול Haiku, פי חמישים),
+    ולכן הוא מוכן רק בשעות שנקבעו ורק למי שפסק הדין מהגוף אישר.
 
-    ⚠️ **זו נוחות ולא תלות:** כשאין טיוטה מוכנה, הלחיצה מכינה אותה בזמן
+    ⚠️ **זו נוחות ולא תלות:** כשאין ניסוח מוכן, הלחיצה מכינה אותו בזמן
     אמת בדיוק כמו קודם.
 
     מחזיר (טיוטות משימה שהוכנו, טיוטות מענה שהוכנו).
@@ -302,38 +315,72 @@ def prepare_drafts(
         return 0, 0
 
     tasks_made = 0
-    for item in _newer_than([t.email for t in triaged if t.relevant], cred.last_prepared_at):
-        if gmail.prepared_for(item.id) and gmail.prepared_for(item.id).task:
+    for item in [one.email for one in triaged if one.relevant]:
+        if tasks_made >= PREPARE_PER_RUN:
+            break
+        ready = gmail.prepared_for(db, item.id)
+        if ready and ready.task:
             continue
         try:
             mail = gmail.fetch_full(db, item.id)
-            gmail.remember_prepared(item.id, moment, task=gmail.task_draft(mail))
+            gmail.remember_prepared(
+                db,
+                item.id,
+                moment,
+                task=gmail.task_draft(mail),
+                thread_id=item.thread_id,
+            )
             tasks_made += 1
         except Exception:  # noqa: BLE001 - הכנה היא נוחות
             log.warning("הכנת טיוטת משימה ל-%s נכשלה", item.id)
-    cred.last_prepared_at = moment
+
+    # פסק הדין מהגוף, לרובריקה בלבד. ⚠️ **זה מה שחוסם את המודל היקר**
+    waiting = rubric(db, triaged)
+    checked = 0
+    for item in waiting:
+        if checked >= PREPARE_PER_RUN:
+            break
+        ready = gmail.prepared_for(db, item.id)
+        if ready and ready.needs_reply is not None:
+            continue
+        try:
+            mail = gmail.fetch_full(db, item.id)
+            gmail.remember_verdict(
+                db, item.id, item.thread_id, gmail.needs_reply_verdict(mail), moment
+            )
+            checked += 1
+        except Exception:  # noqa: BLE001 - הכנה היא נוחות
+            log.warning("פסק הדין ל-%s נכשל", item.id)
 
     replies_made = 0
     if moment.astimezone(gmail.local_tz()).hour in _prepare_hours():
-        wanted = [t.email for t in triaged if t.needs_reply]
         block = memory.build_block(db)
-        for item in _newer_than(wanted, cred.last_reply_prepared_at):
-            ready = gmail.prepared_for(item.id)
-            if ready and ready.replies:
+        for item in waiting:
+            if replies_made >= PREPARE_PER_RUN:
+                break
+            ready = gmail.prepared_for(db, item.id)
+            if ready is None or not ready.needs_reply or ready.replies:
                 continue
             try:
                 mail = gmail.fetch_full(db, item.id)
                 options = gmail.reply_suggestions(mail, block)
                 if options:
-                    gmail.remember_prepared(item.id, moment, replies=options)
+                    gmail.remember_prepared(
+                        db, item.id, moment, replies=options, thread_id=item.thread_id
+                    )
                     replies_made += 1
             except Exception:  # noqa: BLE001 - הכנה היא נוחות
                 log.warning("הכנת טיוטת מענה ל-%s נכשלה", item.id)
-        cred.last_reply_prepared_at = moment
 
-    db.commit()
-    if tasks_made or replies_made:
-        log.info("הוכנו מראש: %d משימות, %d מענים", tasks_made, replies_made)
+    # ⚠️ מה ששמור בשרת מוגבל בגיל, וזה חלק מההכרעה לשמור במסד
+    gmail.purge_drafts(db, moment)
+    if tasks_made or checked or replies_made:
+        log.info(
+            "הוכנו מראש: %d משימות, %d פסקי דין, %d מענים",
+            tasks_made,
+            checked,
+            replies_made,
+        )
     return tasks_made, replies_made
 
 

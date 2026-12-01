@@ -383,10 +383,11 @@ class GoogleCredential(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="connected", nullable=False)
     last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # ⚠️⚠️ מתי הוכנו טיוטות בפעם האחרונה. **זה מה שמונע התחדשות
-    # בלולאה:** מטמון הטיוטות חי בזיכרון, ולכן הפעלה מחדש מוחקת אותו,
-    # ובלי חותמת במסד הסבב הבא היה מכין מחדש טיוטה לכל מייל שעדיין
-    # בדואר הנכנס — ועל מענה זה מודל יקר. ⚠️ זמנים בלבד, לא תוכן
+    # ⚠️⚠️ **שתי החותמות האלה אינן נקראות יותר** (26.11.2026). הן מנעו
+    # הכנה כפולה בזמן שהטיוטות חיו בזיכרון התהליך — ובדיוק הן גם מה
+    # שמנע הכנה **מחדש** אחרי פריסה, לנצח. מאז ``email_drafts``
+    # (מיגרציה 0019) השורה עצמה היא הזיכרון, והיא שורדת פריסה.
+    # ⚠️ העמודות נשארות כדי לא למחוק נתון במיגרציה בלי צורך
     last_prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_reply_prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # ⚠️ באיזה יום כבר יצא הסיכום. בלעדיו הוא היה יוצא בכל סבב של
@@ -433,3 +434,45 @@ class EventBrief(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     event_id: Mapped[str] = mapped_column(String(200), nullable=False)
     briefed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EmailDraft(Base):
+    """מה שהוכן מראש למייל אחד: פסק דין «דורש מענה», וטיוטות (שלב 4-7).
+
+    ⚠️⚠️ **זו הטבלה היחידה בפרויקט ששומרת תוכן שנגזר ממייל.** עד
+    26.11.2026 ההבטחה הייתה גורפת — «תוכן המיילים אינו נשמר בשרת» —
+    והמשתמש הכריע במפורש להחליף אותה, אחרי שהוצגו לו החלופה (הכנה
+    מחדש אחרי כל פריסה, בכמה סנטים) והמחיר: הניסוחים נכנסים גם
+    לגיבוי היומי, שאינו מוצפן. ⚠️ **שני דפי המדיניות עודכנו בהתאם**,
+    ו-``purge_drafts`` מוחק לפי גיל.
+
+    ⚠️ **הטבלה אינה בהרשאות הקריאה של הבוט** (``assistant_ro``,
+    מיגרציה 0009) ואינה ב-``SCHEMA_DOC``: מה שבמסד נמצא במרחק שורה
+    אחת מהמודל, וטיוטה היא טקסט שאדם חיצוני השפיע עליו.
+
+    ⚠️⚠️ **והיא גם הזיכרון שמונע הכנה כפולה.** עד כה המטמון היה
+    בזיכרון התהליך וחותמת במסד מנעה הכנה מחדש — ולכן **פריסה מחקה את
+    הטיוטות ושום דבר לא הכין אותן שוב, לנצח.** השורה כאן היא גם מה
+    שמוכן וגם ההוכחה שכבר שולם עליו.
+    """
+
+    __tablename__ = "email_drafts"
+    __table_args__ = (UniqueConstraint("message_id", name="email_draft_once"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    # פסק הדין מהגוף: האם המייל מחכה לתשובה בכתב. ⚠️ **זה מה שחוסם את
+    # המודל היקר** — בלעדיו היינו מנסחים תשובה גם לחשבונית
+    needs_reply: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # שלוש ההצעות, כ-JSON. ⚠️ תוכן שנגזר מהמייל
+    replies_json: Mapped[str | None] = mapped_column(Text)
+    prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # טיוטת המשימה (כותרת, תאריך, תקציר). ⚠️ גם היא תוכן שנגזר מהמייל
+    task_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

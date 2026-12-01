@@ -76,6 +76,12 @@ export default function MailRow({
                 דורש מענה
               </span>
             )}
+            {/* ⚠️ הניסוחים כבר במסד: הלחיצה תהיה מיידית ולא שבע שניות */}
+            {item.draft_ready && (
+              <span className="pill draft-ready" title="הניסוחים הוכנו מראש">
+                ניסוחים מוכנים
+              </span>
+            )}
           </span>
           <span className="muted mail-when">
             {item.has_attachments && (

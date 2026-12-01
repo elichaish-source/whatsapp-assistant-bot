@@ -39,6 +39,17 @@ def connected(db, monkeypatch):
     db.rollback()
 
 
+@pytest.fixture(autouse=True)
+def no_thread_reads(monkeypatch):
+    """⚠️ הרובריקה «דורש מענה» היא קריאת רשת לכל שרשור.
+
+    ברירת המחדל בבדיקות היא "אף אחד אינו מחכה לי", כדי ששום בדיקה
+    קיימת לא תפנה לגוגל בלי כוונה. מי שבודק את הרובריקה מחליף את זה.
+    """
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: set())
+    gmail.clear_tail_cache()
+
+
 def mail(number: int, address: str = "dani@example.com", **extra):
     """⚠️ מייל של **היום**, ולא תאריך קבוע.
 
@@ -75,21 +86,29 @@ def full(number: int = 1, body: str = "שלום, מצרף את החוזה.", **e
 
 
 def listed(monkeypatch, items, verdicts=None):
-    """מחליפה את הרשימה ואת הסיווג. ברירת המחדל: הכול חשוב."""
-    monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: items)
+    """מחליפה את הרשימה ואת הסיווג. ברירת המחדל: הכול חשוב.
+
+    ‏``verdicts`` הוא ``{id: (relevant, line)}``, ואפשר שלישי —
+    ‏``needs_reply`` של המודל. ⚠️ **הוא אינו מה שקובע את הרובריקה**:
+    זו ``pending_on_you``, והבדלה הזאת היא ההכרעה מ-26.11.2026.
+    """
     decide = verdicts or {}
+
+    def one(item, client_emails):
+        row = decide.get(item.id) or (True, "")
+        return gmail.Triaged(
+            email=item,
+            relevant=row[0],
+            line=row[1] or f"תיאור {item.id}",
+            needs_reply=bool(row[2]) if len(row) > 2 else False,
+            forced=item.sender_email.lower() in (client_emails or set()),
+        )
+
+    monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: items)
     monkeypatch.setattr(
         gmail,
         "triage",
-        lambda emails, client_emails=None: [
-            gmail.Triaged(
-                email=item,
-                relevant=decide.get(item.id, (True, ""))[0],
-                line=decide.get(item.id, (True, ""))[1] or f"תיאור {item.id}",
-                forced=item.sender_email.lower() in (client_emails or set()),
-            )
-            for item in emails
-        ],
+        lambda emails, client_emails=None: [one(item, client_emails) for item in emails],
     )
 
 
@@ -870,17 +889,10 @@ def test_replying_requires_a_login(anon, connected, no_send):
 # סבב — מאות פעמים ביום.
 
 
-@pytest.fixture(autouse=True)
-def clean_prepared():
-    gmail.clear_prepared()
-    yield
-    gmail.clear_prepared()
-
-
 @pytest.fixture
 def no_models(monkeypatch):
     """סופר קריאות למודל, בלי לקרוא לו."""
-    calls = {"task": 0, "reply": 0}
+    calls = {"task": 0, "reply": 0, "verdict": 0, "verdict_says": True}
 
     def task(mail):
         calls["task"] += 1
@@ -890,13 +902,23 @@ def no_models(monkeypatch):
         calls["reply"] += 1
         return [gmail.ReplyOption(label="מאשר", text="בסדר")]
 
+    def verdict(mail):
+        calls["verdict"] += 1
+        return calls["verdict_says"]
+
     monkeypatch.setattr(gmail, "task_draft", task)
     monkeypatch.setattr(gmail, "reply_suggestions", reply)
+    monkeypatch.setattr(gmail, "needs_reply_verdict", verdict)
     monkeypatch.setattr(gmail, "fetch_full", lambda db_, mid: full(1))
     return calls
 
 
-def triaged_as(monkeypatch, rows, needs_reply_ids=()):
+def triaged_as(monkeypatch, rows, needs_reply_ids=(), awaiting=True):
+    """מחליפה רשימה, סיווג ועובדת «מחכה לי».
+
+    ⚠️ ``awaiting`` הוא **עובדה** ולא המודל: מאז 26.11.2026 הרובריקה
+    נקבעת ממנו, ו-``needs_reply`` של הסיווג אינו מכניס לשם אף אחד.
+    """
     monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: rows)
     monkeypatch.setattr(
         gmail,
@@ -910,6 +932,11 @@ def triaged_as(monkeypatch, rows, needs_reply_ids=()):
             )
             for item in emails
         ],
+    )
+    monkeypatch.setattr(
+        gmail,
+        "pending_on_you",
+        lambda db_, items: {one.id for one in items} if awaiting else set(),
     )
 
 
@@ -933,38 +960,38 @@ def test_the_same_mail_is_never_prepared_twice(db, connected, monkeypatch, no_mo
 
 
 def test_a_restart_does_not_cause_a_second_preparation(db, connected, monkeypatch, no_models):
-    """⚠️⚠️ המטמון בזיכרון נמחק בכל פריסה, והחותמת במסד שורדת.
+    """⚠️⚠️ **זה הבאג שהשלב הזה תיקן, מהכיוון ההפוך.**
 
-    בלי החותמת, כל הפעלה מחדש הייתה מכינה מחדש טיוטה לכל מייל בתיבה —
-    ועל מענה זה מודל יקר.
+    עד 26.11.2026 הטיוטות היו בזיכרון התהליך וחותמת במסד מנעה הכנה
+    מחדש — ולכן פריסה מחקה הכול, והחותמת דאגה שזה לא יוכן שוב לנצח.
+    מול התיבה האמיתית נמדדה **טיוטת מענה אחת ב-24 שעות**. עכשיו
+    ``email_drafts`` היא גם מה שמוכן וגם ההוכחה ששולם עליו, ולכן
+    הפעלה מחדש אינה מכינה שוב **וגם אינה מאבדת כלום**.
 
-    ⚠️⚠️ **``moment`` מועבר במפורש, ולא נלקח מהשעון.** ‏``mail()`` בונה
-    מייל של היום בשעה 09:0X, והחותמת היא ``now()`` — ולכן בלי זה הבדיקה
-    עברה ביום ונפלה **בכל לילה בין חצות לתשע בבוקר**, כשהמייל "של היום"
-    עוד בעתיד והחותמת אינה מסננת אותו. זה קרה ב-25.11.2026 ב-00:1x.
-    זה אותו לקח שנרשם על תאריך קבוע, בצורה מתוחכמת יותר: **גם שעה קבועה
-    היא תאריך קבוע**, ומה שהבדיקה באמת בודקת הוא החותמת ולא השעון.
+    ⚠️ ``SessionLocal`` חדש הוא מה שמדמה תהליך חדש.
     """
     from app.bot import reminders
 
     triaged_as(monkeypatch, [mail(1)])
-    after = now().astimezone(IL).replace(hour=10, minute=0, second=0, microsecond=0)
-    reminders.prepare_drafts(db, moment=after)
-    # הפעלה מחדש: הזיכרון נמחק, המסד נשאר
-    gmail.clear_prepared()
-    reminders.prepare_drafts(db, moment=after)
+    reminders.prepare_drafts(db)
+    with SessionLocal() as fresh:
+        reminders.prepare_drafts(fresh)
     assert no_models["task"] == 1
+    # ⚠️ וגם לא אבד: הטיוטה עדיין שם אחרי ה"הפעלה מחדש"
+    assert gmail.prepared_for(db, "gid-1").task is not None
 
 
-def test_a_mail_that_arrived_after_the_stamp_is_prepared(db, connected, monkeypatch, no_models):
+def test_a_mail_without_a_row_is_prepared(db, connected, monkeypatch, no_models):
+    """⚠️ מה שקובע הוא קיום השורה במסד, ולא חותמת זמן.
+
+    החותמת היא מה שגרם למייל ישן לא לקבל טיוטה לעולם — גם כשהיא
+    נמחקה מהזיכרון.
+    """
     from app.bot import reminders
 
     triaged_as(monkeypatch, [mail(1)])
     reminders.prepare_drafts(db)
-    # מייל חדש יותר מהחותמת
-    later = mail(2)
-    later.received_at = now().astimezone(IL) + timedelta(minutes=5)
-    triaged_as(monkeypatch, [later])
+    triaged_as(monkeypatch, [mail(2)])
     assert reminders.prepare_drafts(db)[0] == 1
     assert no_models["task"] == 2
 
@@ -973,30 +1000,70 @@ def test_replies_are_prepared_only_at_the_chosen_hours(db, connected, monkeypatc
     """⚠️ המענה יקר פי חמישים מהמשימה, ולכן אינו רץ בכל סבב."""
     from app.bot import reminders
 
-    triaged_as(monkeypatch, [mail(1)], needs_reply_ids={"gid-1"})
+    triaged_as(monkeypatch, [mail(1)])
     monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
 
     at_nine = now().astimezone(IL).replace(hour=9, minute=0)
     assert reminders.prepare_drafts(db, moment=at_nine)[1] == 0
     assert no_models["reply"] == 0
+    # ⚠️ פסק הדין כן נבדק בשעה שאינה שעת הכנה: הוא זול, והוא מה
+    # שקובע מי בכלל יקבל ניסוח
+    assert no_models["verdict"] == 1
 
-    gmail.clear_prepared()
     at_seven = now().astimezone(IL).replace(hour=7, minute=0)
     assert reminders.prepare_drafts(db, moment=at_seven)[1] == 1
     assert no_models["reply"] == 1
+    # ⚠️ ולא נבדק שוב: ``checked_at`` שמור
+    assert no_models["verdict"] == 1
 
 
 def test_a_mail_that_needs_no_reply_gets_no_reply_draft(db, connected, monkeypatch, no_models):
     """⚠️ חשבונית חשובה, אבל עונים עליה בתשלום ולא במילים."""
     from app.bot import reminders
 
-    triaged_as(monkeypatch, [mail(1)], needs_reply_ids=set())
+    triaged_as(monkeypatch, [mail(1)])
+    no_models["verdict_says"] = False
     monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
     at_seven = now().astimezone(IL).replace(hour=7, minute=0)
     reminders.prepare_drafts(db, moment=at_seven)
     assert no_models["reply"] == 0
     # אבל טיוטת המשימה כן הוכנה
     assert no_models["task"] == 1
+
+
+def test_a_mail_nobody_is_waiting_on_gets_no_verdict_and_no_reply(
+    db, connected, monkeypatch, no_models
+):
+    """⚠️⚠️ **הרובריקה היא מה שחוסם את שני המודלים.**
+
+    מייל שאני כתבתי בו אחרון אינו מחכה לתשובה ממני, ולכן אין טעם
+    לשאול עליו את הגוף ואין טעם לנסח לו תשובה. טיוטת המשימה כן
+    מוכנה — היא זולה פי חמישים, והיא שימושית לכל מייל חשוב.
+    """
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)], awaiting=False)
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    reminders.prepare_drafts(db, moment=at_seven)
+    assert no_models["verdict"] == 0
+    assert no_models["reply"] == 0
+    assert no_models["task"] == 1
+
+
+def test_one_round_does_not_prepare_without_limit(db, connected, monkeypatch, no_models):
+    """⚠️ תקרה לסבב, כמו בהתראות: סבב אחד לא ייצר עשרות קריאות.
+
+    ⚠️ **והוא גם אינו מוותר** — הסבב הבא ממשיך מאיפה שנעצר.
+    """
+    from app.bot import reminders
+
+    monkeypatch.setattr(reminders, "PREPARE_PER_RUN", 2)
+    triaged_as(monkeypatch, [mail(number) for number in range(1, 6)])
+    assert reminders.prepare_drafts(db)[0] == 2
+    assert reminders.prepare_drafts(db)[0] == 2
+    assert reminders.prepare_drafts(db)[0] == 1
+    assert no_models["task"] == 5
 
 
 def test_without_a_google_connection_nothing_is_prepared(db, monkeypatch, no_models):
@@ -1044,9 +1111,10 @@ def test_the_reply_draft_reports_when_it_was_prepared(client, connected, monkeyp
         "reply_target",
         lambda db_, mid: gmail.ReplyTarget(to="a@b.com", subject="Re: x", thread_id="t"),
     )
-    gmail.remember_prepared(
-        "gid-1", now(), replies=[gmail.ReplyOption(label="מאשר", text="בסדר")]
-    )
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh, "gid-1", now(), replies=[gmail.ReplyOption(label="מאשר", text="בסדר")]
+        )
     body = client.get("/api/emails/gid-1/reply-draft").json()
     assert body["prepared_at"] is not None
     assert no_models["reply"] == 0
@@ -1362,3 +1430,176 @@ def test_downloading_needs_a_user(client, monkeypatch):
     )
     client.cookies.clear()
     assert client.get("/api/emails/gid-1/attachments/a1").status_code == 401
+
+
+# --- הרובריקה «דורש מענה» (שלב 4-7) ---
+#
+# ⚠️⚠️ מה שהבדיקות כאן שומרות עליו: **שהרובריקה היא עובדה**. מול התיבה
+# האמיתית הסיווג של המודל — שרץ על כותרת ועל snippet — סימן
+# ``needs_reply`` על מייל אחד מתוך 23, ולכן רובריקה שנבנית עליו ריקה
+# כמעט לגמרי. זה נמדד, ולא הונח.
+
+
+def test_the_rubric_is_the_fact_and_not_the_model(client, connected, monkeypatch):
+    """מייל שההודעה האחרונה בשרשור שלו אינה ממני נכנס לרובריקה."""
+    listed(monkeypatch, [mail(1), mail(2)])
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: {"gid-1"})
+
+    body = client.get("/api/emails").json()
+    rows = {item["id"]: item for item in body["items"]}
+    assert rows["gid-1"]["awaiting"] is True
+    assert rows["gid-2"]["awaiting"] is False
+    # ⚠️ והמונה נספר בשרת, כדי שלא ייפרד ממה שהלשונית מציגה
+    assert body["awaiting"] == 1
+
+
+def test_the_model_flag_does_not_put_anything_in_the_rubric(client, connected, monkeypatch):
+    """⚠️⚠️ ``needs_reply`` של המודל נשאר גלולה על השורה ולא יותר.
+
+    זו ההכרעה מ-26.11.2026: אחרי שנמדד שהוא מסמן 1 מתוך 23, הוא אינו
+    מה שקובע מה נראה.
+    """
+    listed(monkeypatch, [mail(1)], verdicts={"gid-1": (True, "שורה", True)})
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: set())
+
+    body = client.get("/api/emails").json()
+    assert body["items"][0]["needs_reply"] is True
+    assert body["items"][0]["awaiting"] is False
+    assert body["awaiting"] == 0
+
+
+def test_the_rubric_is_asked_only_about_important_mail(client, connected, monkeypatch):
+    """⚠️ זו קריאת רשת לכל שרשור, ומייל שהסינון דחה אינו מעניין."""
+    listed(
+        monkeypatch,
+        [mail(1), mail(2)],
+        verdicts={"gid-1": (True, "שורה", False), "gid-2": (False, "פרסומת", False)},
+    )
+    asked: list[str] = []
+
+    def spy(db_, rows):
+        asked.extend(one.id for one in rows)
+        return set()
+
+    monkeypatch.setattr(gmail, "pending_on_you", spy)
+    assert client.get("/api/emails").status_code == 200
+    assert asked == ["gid-1"]
+
+
+def test_a_failure_to_read_threads_does_not_break_the_list(client, connected, monkeypatch):
+    """⚠️ הרובריקה היא תוספת ולא הרשימה. כשל שלה אינו מפיל את המסך."""
+    listed(monkeypatch, [mail(1)])
+
+    def boom(db_, rows):
+        raise gmail.GmailError("רשת")
+
+    monkeypatch.setattr(gmail, "pending_on_you", boom)
+    body = client.get("/api/emails").json()
+    assert body["awaiting"] == 0
+    assert len(body["items"]) == 1
+
+
+def test_a_ready_wording_is_announced_in_the_list(client, connected, monkeypatch, db):
+    """המסך אומר מראש מי ייפתח מיד, כדי שההמתנה לא תהיה הפתעה."""
+    listed(monkeypatch, [mail(1), mail(2)])
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh, "gid-1", now(), replies=[gmail.ReplyOption(label="מאשר", text="בסדר")]
+        )
+    rows = {item["id"]: item for item in client.get("/api/emails").json()["items"]}
+    assert rows["gid-1"]["draft_ready"] is True
+    assert rows["gid-2"]["draft_ready"] is False
+
+
+def test_sending_a_reply_throws_away_what_was_prepared(client, connected, monkeypatch, db):
+    """⚠️⚠️ מרגע שעניתי, ניסוח מוכן אינו מיותר אלא **מטעה** — ותוכן
+    שאין בו צורך אינו נשמר."""
+    monkeypatch.setattr(
+        gmail,
+        "send_reply",
+        lambda db_, mid, body: gmail.ReplyTarget(
+            to="dani@example.com", subject="Re: נושא 1", thread_id="th-1"
+        ),
+    )
+    monkeypatch.setattr(gmail, "archive", lambda db_, ids: list(ids))
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh,
+            "gid-1",
+            now(),
+            replies=[gmail.ReplyOption(label="מאשר", text="בסדר")],
+            thread_id="th-1",
+        )
+    assert client.post("/api/emails/gid-1/reply", json={"body": "בסדר"}).status_code == 200
+    with SessionLocal() as fresh:
+        assert gmail.prepared_for(fresh, "gid-1") is None
+
+
+def test_mail_content_is_stored_only_in_the_drafts_table(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ **ההבטחה צומצמה במדויק, ולא בוטלה** (26.11.2026).
+
+    עד עכשיו היא הייתה גורפת — "תוכן המיילים אינו נשמר בשרת" — והמשתמש
+    הכריע להחליף אותה כדי שהניסוחים ישרדו פריסה. מה שנשאר אסור: תוכן
+    מייל **בכל עמודה אחרת**. הבדיקה עוברת על כל העמודות הטקסטואליות
+    בכל הטבלאות, ולכן טבלה חדשה שתישמור תוכן תיתפס כאן.
+
+    ⚠️ אם היא נשברת, צריך לעדכן את ``frontend/public/privacy.html``
+    ואת ``terms.html`` — הם מוגשים ב-/privacy וב-/terms, וגוגל מצביעה
+    עליהם.
+    """
+    from app.bot import reminders
+
+    secret = "סודי לגמרי"
+    monkeypatch.setattr(gmail, "fetch_full", lambda db_, mid: full(1, body=secret))
+    monkeypatch.setattr(
+        gmail, "task_draft", lambda m: gmail.TaskDraft(secret, "", secret)
+    )
+    monkeypatch.setattr(
+        gmail, "reply_suggestions", lambda m, block="": [gmail.ReplyOption("מאשר", secret)]
+    )
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+    triaged_as(monkeypatch, [mail(1)])
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    reminders.prepare_drafts(db, moment=at_seven)
+
+    db.expire_all()
+    with SessionLocal() as raw:
+        columns = raw.execute(
+            text(
+                "SELECT table_name, column_name FROM information_schema.columns"
+                " WHERE table_schema = 'public'"
+                " AND data_type IN ('text', 'character varying')"
+            )
+        ).all()
+        assert columns, "לא נמצאו עמודות לבדוק — הבדיקה חייבת לכסות משהו"
+        found_in_drafts = 0
+        for table, column in columns:
+            hits = raw.execute(
+                text(f'SELECT count(*) FROM "{table}" WHERE "{column}" LIKE :needle'),
+                {"needle": f"%{secret}%"},
+            ).scalar_one()
+            if table == "email_drafts" and column in ("replies_json", "task_json"):
+                found_in_drafts += hits
+                continue
+            assert hits == 0, f"תוכן מייל נשמר ב-{table}.{column}"
+        # ⚠️ ולא בדיקה ריקה: התוכן באמת נשמר, ובמקום היחיד שמותר לו
+        assert found_in_drafts == 2
+
+
+def test_the_drafts_table_is_not_readable_by_the_bot():
+    """⚠️⚠️ מה שבמסד נמצא במרחק שורה אחת מהמודל.
+
+    הבוט כותב ``SELECT`` והקוד מריץ אותו כ-``assistant_ro`` על שש
+    טבלאות בלבד. טיוטה היא טקסט שאדם חיצוני השפיע עליו, ולכן היא
+    אינה אחת מהן — והיא גם לא ב-``SCHEMA_DOC``, שהוא מה שהמודל רואה.
+    """
+    from pathlib import Path
+
+    from app import queries
+
+    assert "email_drafts" not in queries.SCHEMA_DOC
+    root = Path(__file__).resolve().parents[1]
+    grants = (root / "alembic" / "versions" / "0009_bot_queries.py").read_text(
+        encoding="utf-8"
+    )
+    assert "email_drafts" not in grants
