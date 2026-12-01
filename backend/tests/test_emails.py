@@ -1603,3 +1603,55 @@ def test_the_drafts_table_is_not_readable_by_the_bot():
         encoding="utf-8"
     )
     assert "email_drafts" not in grants
+
+
+# --- פסק דין שלא הוכרע (נתפס מול התיבה 26.11.2026) ---
+#
+# 🚨 עד התיקון, כשל של המודל הוחזר כ-``False`` ונשמר במסד כ"נבדק ויצא
+# שלא" — ולכן חיתוך חולף **פסל את המייל לנצח**. הכלל "פעם אחת לכל מייל
+# אי פעם" הוא מה שמגביל את העלות, והוא גם מה שהפך כשל רגעי לקבוע.
+
+
+def test_an_undecided_verdict_is_not_stored(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ **כשל אינו תשובה**, ולכן אינו נשמר."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    no_models["verdict_says"] = None
+    reminders.prepare_drafts(db)
+    ready = gmail.prepared_for(db, "gid-1")
+    assert ready is not None and ready.needs_reply is None
+
+
+def test_the_next_round_asks_again_after_an_undecided_verdict(
+    db, connected, monkeypatch, no_models
+):
+    """⚠️ וזה בדיוק מה שלא קרה קודם: הסבב הבא דילג לנצח."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    no_models["verdict_says"] = None
+    reminders.prepare_drafts(db)
+    assert no_models["verdict"] == 1
+    no_models["verdict_says"] = True
+    reminders.prepare_drafts(db)
+    assert no_models["verdict"] == 2
+    ready = gmail.prepared_for(db, "gid-1")
+    assert ready is not None and ready.needs_reply is True
+
+
+def test_undecided_verdicts_still_respect_the_per_round_cap(
+    db, connected, monkeypatch, no_models
+):
+    """⚠️ **התקרה סופרת ניסיונות ולא הצלחות.**
+
+    אחרת תקלה מתמשכת — מפתח שפג, גוגל שלא עונה — הייתה מייצרת שליפה
+    וקריאה למודל לכל מייל ברובריקה, בכל סבב, לנצח.
+    """
+    from app.bot import reminders
+
+    monkeypatch.setattr(reminders, "PREPARE_PER_RUN", 2)
+    triaged_as(monkeypatch, [mail(number) for number in range(1, 6)])
+    no_models["verdict_says"] = None
+    reminders.prepare_drafts(db)
+    assert no_models["verdict"] == 2
