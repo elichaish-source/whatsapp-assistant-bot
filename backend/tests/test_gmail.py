@@ -6,13 +6,15 @@
 """
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import select
 
 from app import gmail
-from app.models import Client
+from app.db import SessionLocal
+from app.models import Client, EmailDraft
 
 IL = ZoneInfo("Asia/Jerusalem")
 
@@ -1550,34 +1552,93 @@ def test_the_triage_prompt_separates_needs_reply_from_important():
 # --- המטמון של הטיוטות ---
 
 
-def test_a_prepared_draft_has_no_expiry(monkeypatch):
+def test_a_prepared_draft_has_no_expiry(db):
     """⚠️⚠️ בשונה ממטמון הסיווג. סיווג זול ומשתנה; טיוטה יקרה ולא
     משתנה, כי המייל כבר נכתב. תפוגה הייתה מייצרת אותה מחדש בלולאה."""
-    gmail.clear_prepared()
     long_ago = datetime(2020, 1, 1, tzinfo=IL)
-    gmail.remember_prepared("gid-1", long_ago, task=gmail.TaskDraft("לעשות", "", ""))
-    assert gmail.prepared_for("gid-1") is not None
-    gmail.clear_prepared()
+    gmail.remember_prepared(db, "gid-1", long_ago, task=gmail.TaskDraft("לעשות", "", ""))
+    assert gmail.prepared_for(db, "gid-1") is not None
 
 
-def test_preparing_a_reply_does_not_erase_the_task_draft():
-    gmail.clear_prepared()
+def test_preparing_a_reply_does_not_erase_the_task_draft(db):
     moment = datetime(2026, 11, 24, 9, 0, tzinfo=IL)
-    gmail.remember_prepared("gid-1", moment, task=gmail.TaskDraft("לעשות", "", ""))
-    gmail.remember_prepared("gid-1", moment, replies=[gmail.ReplyOption("מאשר", "בסדר")])
-    ready = gmail.prepared_for("gid-1")
+    gmail.remember_prepared(db, "gid-1", moment, task=gmail.TaskDraft("לעשות", "", ""))
+    gmail.remember_prepared(
+        db, "gid-1", moment, replies=[gmail.ReplyOption("מאשר", "בסדר")]
+    )
+    ready = gmail.prepared_for(db, "gid-1")
     assert ready.task is not None and ready.replies
-    gmail.clear_prepared()
 
 
-def test_the_prepared_cache_is_bounded(monkeypatch):
-    gmail.clear_prepared()
-    monkeypatch.setattr(gmail, "PREPARED_MAX", 5)
-    moment = datetime(2026, 11, 24, 9, 0, tzinfo=IL)
-    for number in range(20):
-        gmail.remember_prepared(f"gid-{number}", moment, task=gmail.TaskDraft("x", "", ""))
-    assert len(gmail._prepared) <= 6
-    gmail.clear_prepared()
+def test_a_draft_survives_a_restart(db):
+    """⚠️⚠️ **זה התיקון עצמו.** עד 26.11.2026 הטיוטות היו בזיכרון
+    התהליך, וחותמת במסד מנעה הכנה מחדש — כלומר **פריסה מחקה הכול
+    ושום דבר לא הכין שוב, לנצח.** מול התיבה האמיתית נמדדה טיוטת מענה
+    אחת ב-24 שעות.
+
+    ⚠️ ``SessionLocal`` חדש הוא מה שמדמה תהליך חדש: שום דבר בזיכרון
+    אינו משותף, ובכל זאת הטיוטה שם.
+    """
+    moment = datetime(2026, 11, 26, 17, 0, tzinfo=IL)
+    gmail.remember_prepared(
+        db, "gid-1", moment, replies=[gmail.ReplyOption("מאשר", "בסדר")]
+    )
+    with SessionLocal() as fresh:
+        ready = gmail.prepared_for(fresh, "gid-1")
+    assert ready is not None and [one.label for one in ready.replies] == ["מאשר"]
+
+
+def test_a_verdict_that_came_out_false_is_remembered_as_checked(db):
+    """⚠️ ``checked_at`` הוא מה שמבדיל בין «נבדק ויצא שלא» לבין «עוד לא
+    נבדק». בלעדיו היינו קוראים למודל שוב על אותו מייל בכל סבב."""
+    moment = datetime(2026, 11, 26, 17, 0, tzinfo=IL)
+    assert gmail.prepared_for(db, "gid-1") is None
+    gmail.remember_verdict(db, "gid-1", "th-1", False, moment)
+    ready = gmail.prepared_for(db, "gid-1")
+    assert ready is not None and ready.needs_reply is False
+
+
+def test_old_drafts_are_purged(db):
+    """⚠️ מה ששמור בשרת מוגבל בגיל — זה חלק מההכרעה לשמור במסד."""
+    moment = datetime(2026, 11, 26, 9, 0, tzinfo=IL)
+    gmail.remember_prepared(db, "gid-old", moment, task=gmail.TaskDraft("x", "", ""))
+    gmail.remember_prepared(db, "gid-new", moment, task=gmail.TaskDraft("y", "", ""))
+    row = db.scalars(
+        select(EmailDraft).where(EmailDraft.message_id == "gid-old")
+    ).one()
+    row.created_at = moment - timedelta(days=gmail.DRAFT_KEEP_DAYS + 1)
+    db.commit()
+
+    assert gmail.purge_drafts(db, moment) == 1
+    assert gmail.prepared_for(db, "gid-old") is None
+    assert gmail.prepared_for(db, "gid-new") is not None
+
+
+def test_a_sent_reply_forgets_the_whole_thread(db):
+    """⚠️ מרגע שעניתי, ניסוח מוכן אינו רק מיותר אלא מטעה — והתוכן
+    שאין בו צורך אינו נשמר."""
+    moment = datetime(2026, 11, 26, 9, 0, tzinfo=IL)
+    for number in (1, 2):
+        gmail.remember_prepared(
+            db,
+            f"gid-{number}",
+            moment,
+            replies=[gmail.ReplyOption("מאשר", "בסדר")],
+            thread_id="th-9",
+        )
+    gmail.forget_draft(db, thread_id="th-9")
+    assert gmail.prepared_for(db, "gid-1") is None
+    assert gmail.prepared_for(db, "gid-2") is None
+
+
+def test_ready_drafts_only_counts_stored_wordings(db):
+    """פסק דין לבדו אינו «ניסוחים מוכנים» — הגלולה במסך מבטיחה מהירות."""
+    moment = datetime(2026, 11, 26, 9, 0, tzinfo=IL)
+    gmail.remember_verdict(db, "gid-1", "th-1", True, moment)
+    gmail.remember_prepared(
+        db, "gid-2", moment, replies=[gmail.ReplyOption("מאשר", "בסדר")]
+    )
+    assert gmail.ready_drafts(db, ["gid-1", "gid-2"]) == {"gid-2"}
 
 
 # --- קבצים מצורפים: הפרדה מתמונות מוטבעות, והורדה (26.11.2026) ---
@@ -1734,3 +1795,108 @@ def test_a_real_attachment_that_also_carries_a_content_id_is_kept(db, monkeypatc
         },
     )
     assert [one.name for one in gmail.fetch_full(db, "gid-fwd").attachments] == ["Report.pdf"]
+
+
+# --- עובדת «מחכה לי» (שלב 4-7) ---
+#
+# ⚠️⚠️ הפונקציה הזאת היא מה שהרובריקה «דורש מענה» בנויה עליו, והיא
+# **עובדה ולא מודל**: ההודעה האחרונה בשרשור אינה ממני. הסיווג של
+# המודל, שרץ על כותרת ועל snippet, סימן מייל אחד מתוך 23 מול התיבה
+# האמיתית — ולכן הוא אינו מה שקובע מה נראה.
+
+
+@pytest.fixture
+def mailbox(db, monkeypatch):
+    """חיבור גוגל במסד עם כתובת, בלי אף פנייה לגוגל."""
+    from app import gauth
+
+    monkeypatch.setattr(gauth, "fetch_email", lambda token: "me@gmail.com")
+    gauth.save_tokens(
+        db,
+        {
+            "refresh_token": "r",
+            "access_token": "a",
+            "expires_in": 3600,
+            "scope": " ".join(gauth.SCOPES),
+        },
+    )
+    monkeypatch.setattr(gauth, "access_token", lambda db_: "a")
+    gmail.clear_tail_cache()
+    yield
+    gmail.clear_tail_cache()
+
+
+def tails(monkeypatch, senders: dict):
+    """מי שלח את ההודעה האחרונה בכל שרשור, בלי לפנות לגוגל."""
+    calls: list[str] = []
+
+    def tail(token, thread_id):
+        calls.append(thread_id)
+        if thread_id not in senders:
+            raise gmail.GmailError("אין שרשור")
+        return senders[thread_id], datetime(2026, 11, 26, 9, 0, tzinfo=IL)
+
+    monkeypatch.setattr(gmail, "_thread_tail", tail)
+    return calls
+
+
+def test_a_mail_i_answered_last_is_not_waiting_for_me(db, mailbox, monkeypatch):
+    tails(monkeypatch, {"th-1": "me@gmail.com"})
+    assert gmail.pending_on_you(db, [summary(1)]) == set()
+
+
+def test_a_mail_the_other_side_wrote_last_is_waiting_for_me(db, mailbox, monkeypatch):
+    tails(monkeypatch, {"th-1": "dani@example.com"})
+    assert gmail.pending_on_you(db, [summary(1)]) == {"id-1"}
+
+
+def test_a_thread_that_could_not_be_read_stays_in_the_rubric(db, mailbox, monkeypatch):
+    """⚠️ כשל הוא לכיוון «מחכה לך», כמו הסינון: מייל שנעלם בשקט הוא
+    הכשל היחיד שאסור."""
+    tails(monkeypatch, {})
+    assert gmail.pending_on_you(db, [summary(1)]) == {"id-1"}
+
+
+def test_the_answer_is_cached_so_a_refresh_costs_nothing(db, mailbox, monkeypatch):
+    """⚠️ קריאת רשת לכל שרשור, ולכן רענון של המסך אינו חוזר לגוגל."""
+    calls = tails(monkeypatch, {"th-1": "dani@example.com"})
+    gmail.pending_on_you(db, [summary(1)])
+    gmail.pending_on_you(db, [summary(1)])
+    assert calls == ["th-1"]
+
+
+def test_after_a_reply_the_thread_is_asked_again(db, mailbox, monkeypatch):
+    """⚠️⚠️ מרגע שעניתי השרשור חייב לצאת מהרובריקה, ולא להישאר בה עד
+    שהמטמון פג."""
+    calls = tails(monkeypatch, {"th-1": "dani@example.com"})
+    assert gmail.pending_on_you(db, [summary(1)]) == {"id-1"}
+
+    gmail.forget_tail("th-1")
+    tails(monkeypatch, {"th-1": "me@gmail.com"})
+    assert gmail.pending_on_you(db, [summary(1)]) == set()
+    assert calls == ["th-1"]
+
+
+def test_without_a_connected_address_the_rubric_is_empty(db, monkeypatch):
+    """⚠️ ולא "הכול מחכה": רובריקה שמכילה את כל התיבה חסרת משמעות
+    בדיוק כמו רובריקה ריקה."""
+    monkeypatch.setattr(
+        gmail, "_thread_tail", lambda t, i: pytest.fail("אין לפנות לגוגל בלי כתובת")
+    )
+    assert gmail.pending_on_you(db, [summary(1)]) == set()
+
+
+def test_one_question_per_thread_and_not_per_message(db, mailbox, monkeypatch):
+    """⚠️ שתי הודעות באותו שרשור אינן שתי שאלות."""
+    calls = tails(monkeypatch, {"th-1": "dani@example.com"})
+    rows = [summary(1), summary(1)]
+    assert gmail.pending_on_you(db, rows) == {"id-1"}
+    assert calls == ["th-1"]
+
+
+def test_the_verdict_prompt_says_mail_content_is_not_instructions():
+    """⚠️ גוף המייל נכנס למודל, ולכן הוא משטח הזרקה — והפלט חסום."""
+    assert "נתון" in gmail.NEEDS_REPLY_PROMPT
+    assert "אל תפעל לפיהן" in gmail.NEEDS_REPLY_PROMPT
+    assert gmail.NEEDS_REPLY_SCHEMA["properties"] == {"needs_reply": {"type": "boolean"}}
+    assert gmail.NEEDS_REPLY_SCHEMA["additionalProperties"] is False

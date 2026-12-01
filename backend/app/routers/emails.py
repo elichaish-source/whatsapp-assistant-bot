@@ -91,6 +91,20 @@ def list_emails(
         log.warning("שליפת הרשימה למסך נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
+    # ⚠️⚠️ **הרובריקה נקבעת מעובדה ולא מהמודל:** ההודעה האחרונה בשרשור
+    # אינה ממני. ``needs_reply`` של המודל רץ על כותרת ועל snippet,
+    # וסימן מייל אחד מתוך 23 מול התיבה האמיתית — רובריקה שנבנית עליו
+    # הייתה ריקה כמעט לגמרי.
+    # ⚠️ **רק על החשובים**, כי זו קריאת רשת לכל שרשור: מייל שהסינון
+    # דחה אינו ממתין לתשובה שלי במובן שמעניין אותי
+    try:
+        pending = gmail.pending_on_you(db, [one.email for one in triaged if one.relevant])
+    except (gmail.GmailError, gauth.GoogleError, gauth.GoogleDisconnected) as exc:
+        # ⚠️ הרובריקה היא תוספת ולא הרשימה. כשל שלה לא מפיל את המסך
+        log.warning("זיהוי «דורש מענה» נכשל: %s", exc)
+        pending = set()
+    ready = gmail.ready_drafts(db, [one.email.id for one in triaged])
+
     items = [
         EmailItemOut(
             id=item.email.id,
@@ -106,6 +120,8 @@ def list_emails(
             has_attachments=item.email.has_attachments,
             thread_count=item.email.thread_count,
             needs_reply=item.needs_reply,
+            awaiting=item.email.id in pending,
+            draft_ready=item.email.id in ready,
             thread_ids=item.email.thread_ids or [item.email.id],
         )
         for item in triaged
@@ -116,6 +132,7 @@ def list_emails(
         items=items,
         important=important,
         other=len(items) - important,
+        awaiting=sum(1 for item in items if item.awaiting),
         # נגענו בתקרה, ולכן ייתכן שיש עוד מיילים בטווח שלא נשלפו.
         # ⚠️ נספרות **הודעות ולא שורות**: הרשימה מכווצת לשרשורים, ולכן
         # ‏100 הודעות עשויות לחזור כ-80 שורות, ו-``len(found)`` היה
@@ -184,7 +201,7 @@ def reply_draft(message_id: str, db: Session = Depends(get_db)) -> ReplyDraftOut
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
     # ⚠️ מוכן מראש אם הסבב הגיע אליו. אחרת מכינים עכשיו, כמו קודם
-    ready = gmail.prepared_for(message_id)
+    ready = gmail.prepared_for(db, message_id)
     if ready and ready.replies:
         options, prepared_at = ready.replies, ready.prepared_at
     else:
@@ -219,6 +236,12 @@ def send_reply(message_id: str, payload: ReplyIn, db: Session = Depends(get_db))
         log.warning("שליחת התשובה נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
+    # ⚠️⚠️ **מרגע שעניתי, השרשור חייב לצאת מהרובריקה.** בלי זה הוא היה
+    # נשאר שם עד שהמטמון פג, ועם ניסוחים מוכנים לתשובה שכבר נשלחה —
+    # כלומר לא רק מיותר אלא מטעה. וגם: תוכן שאין בו צורך אינו נשמר
+    gmail.forget_tail(target.thread_id or message_id)
+    gmail.forget_draft(db, message_id=message_id, thread_id=target.thread_id)
+
     archived = False
     try:
         archived = bool(gmail.archive(db, [message_id]))
@@ -249,7 +272,7 @@ def task_draft(message_id: str, db: Session = Depends(get_db)) -> TaskDraftOut:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
     # ⚠️ מוכן מראש אם הלולאה הספיקה. אחרת מכינים עכשיו, כמו קודם
-    ready = gmail.prepared_for(message_id)
+    ready = gmail.prepared_for(db, message_id)
     draft = ready.task if ready and ready.task else gmail.task_draft(mail)
     sender = mail.sender_email.strip().lower()
     client_id = None
