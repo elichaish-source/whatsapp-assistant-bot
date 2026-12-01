@@ -26,7 +26,11 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from app import notify, waha  # noqa: E402
-from app.db import SessionLocal, engine  # noqa: E402
+from app.db import Base, SessionLocal, engine  # noqa: E402
+
+# ⚠️ הייבוא נחוץ כדי ש-``Base.metadata`` יכיר את כל הטבלאות לפני
+# שהניקוי נגזר ממנו
+from app import models  # noqa: E402,F401
 from app.main import app  # noqa: E402
 
 OWNER = "972501234567"
@@ -42,16 +46,16 @@ def migrated():
 
 @pytest.fixture(autouse=True)
 def clean_db():
+    """⚠️⚠️ **הרשימה נגזרת מהמודלים ואינה נכתבת ביד.**
+
+    עד 26.11.2026 היא הייתה כתובה ביד, ו-``email_drafts`` — טבלה
+    חדשה שהקוד שלה **מבצע commit** — לא נוקתה בין בדיקות. שתים-עשרה
+    בדיקות נפלו, והשגיאות לא רמזו על זה בכלל: הן נראו כאילו ההכנה
+    רצה פעמיים, כי שורה מבדיקה קודמת הייתה עדיין שם.
+    """
+    tables = ", ".join(f'"{table.name}"' for table in Base.metadata.sorted_tables)
     with engine.begin() as conn:
-        conn.execute(
-            text(
-                "TRUNCATE bot_messages, observations, memory_facts, tasks, recurrences, projects,"
-                " client_family_links, clients,"
-                " login_codes, auth_sessions, google_credentials, email_alerts,"
-                " event_briefs"
-                " RESTART IDENTITY CASCADE"
-            )
-        )
+        conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
 
 
 @pytest.fixture(autouse=True)
