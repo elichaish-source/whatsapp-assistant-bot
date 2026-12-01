@@ -36,7 +36,7 @@ export type Priority = "today" | "tomorrow" | "week" | "later";
 
 // מאיפה המשימה הגיעה. ⚠️ `screen` הוא הצ'אט שבמסך הוואטסאפ — אותו בוט
 // ואותן פעולות, רק לא מהטלפון; `dashboard` הוא מה שנוצר בטופס
-export type TaskSource = "whatsapp" | "screen" | "dashboard" | "email" | "claude";
+export type TaskSource = "whatsapp" | "screen" | "dashboard" | "email" | "claude" | "meeting-agent";
 
 export interface Task {
   id: number;
@@ -71,6 +71,8 @@ export const SOURCE_ICONS: Record<TaskSource, string> = {
   dashboard: "🖥️",
   email: "✉️",
   claude: "✨",
+  // משימה שאליחי קיבל על עצמו בפגישת לקוח, מסוכן הפגישות
+  "meeting-agent": "🤝",
 };
 
 export const SOURCE_LABELS: Record<TaskSource, string> = {
@@ -79,6 +81,7 @@ export const SOURCE_LABELS: Record<TaskSource, string> = {
   dashboard: "נוצרה מהמערכת",
   email: "מהמייל",
   claude: "מקלוד",
+  "meeting-agent": "מסיכום פגישה",
 };
 
 export interface MemoryFact {

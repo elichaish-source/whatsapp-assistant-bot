@@ -17,6 +17,7 @@ from .routers import (
     memory,
     projects,
     recurrences,
+    service,
     tasks,
     whatsapp,
 )
@@ -60,6 +61,7 @@ for module in (
     calendar,
     bot,
     whatsapp,
+    service,
 ):
     app.include_router(module.router)
 
