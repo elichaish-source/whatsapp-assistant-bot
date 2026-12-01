@@ -44,16 +44,28 @@ def migrated():
     command.upgrade(cfg, "head")
 
 
+# ⚠️⚠️ **רשימות הייחוס שהמיגרציה זורעת, ושחייבות לשרוד את הניקוי.**
+# המשפחות, התחומים וסוגי המשימה נזרעים פעם אחת במיגרציה, ובדיקות
+# שלמות מסתמכות עליהם (``test_data.py::test_seeded_lists``).
+SEEDED = {"alembic_version", "client_families", "domains", "task_types"}
+
+
 @pytest.fixture(autouse=True)
 def clean_db():
-    """⚠️⚠️ **הרשימה נגזרת מהמודלים ואינה נכתבת ביד.**
+    """⚠️⚠️ **מה שמתנקה נגזר מהמודלים, ומה שנשאר כתוב במפורש.**
 
-    עד 26.11.2026 היא הייתה כתובה ביד, ו-``email_drafts`` — טבלה
-    חדשה שהקוד שלה **מבצע commit** — לא נוקתה בין בדיקות. שתים-עשרה
-    בדיקות נפלו, והשגיאות לא רמזו על זה בכלל: הן נראו כאילו ההכנה
-    רצה פעמיים, כי שורה מבדיקה קודמת הייתה עדיין שם.
+    עד 26.11.2026 הכיוון היה הפוך — רשימת הטבלאות לניקוי נכתבה ביד —
+    ו-``email_drafts``, טבלה חדשה שהקוד שלה **מבצע commit**, לא נוקתה
+    בין בדיקות. שתים-עשרה בדיקות נפלו, ו⚠️ **השגיאות לא רמזו על זה
+    כלל:** הן נראו כאילו ההכנה רצה פעמיים, כי שורה מבדיקה קודמת
+    הייתה עדיין שם. בכיוון הזה טבלה חדשה מתנקה מעצמה, ומה שצריך
+    לשרוד נאמר בשמו.
     """
-    tables = ", ".join(f'"{table.name}"' for table in Base.metadata.sorted_tables)
+    tables = ", ".join(
+        f'"{table.name}"'
+        for table in Base.metadata.sorted_tables
+        if table.name not in SEEDED
+    )
     with engine.begin() as conn:
         conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
 
