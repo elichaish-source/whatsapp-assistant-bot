@@ -7,7 +7,7 @@ ProjectStatus = Literal["active", "done"]
 TaskStatus = Literal["open", "done"]
 Priority = Literal["today", "tomorrow", "week", "later"]
 # מאיפה המשימה הגיעה. הדשבורד מציג אייקון לפי זה
-TaskSource = Literal["whatsapp", "dashboard", "email", "claude"]
+TaskSource = Literal["whatsapp", "dashboard", "email", "claude", "meeting-agent"]
 
 
 def _blank_to_none(value):
@@ -145,8 +145,41 @@ class TaskOut(ORMModel):
     source: TaskSource
     # ריק בכל משימה שלא נוצרה ממייל. ממנו נבנה הקישור חזרה לג'ימייל
     email_message_id: str | None = None
+    # ריק בכל משימה שנוצרה כאן. חוזר כדי שהסוכן שכתב יוכל לאמת מה נשמר
+    external_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class ServiceTaskIn(TaskIn):
+    """משימה שמגיעה מטוקן שירות.
+
+    ⚠️ ``external_id`` **חובה כאן** ואינו רשות: הוא מה שהופך ריצה חוזרת של
+    הסוכן לבלתי מזיקה. בקשה בלי מזהה היא בקשה שאפשר לשלוח פעמיים.
+
+    ⚠️ ``source`` אינו שדה בכלל — הוא נגזר מהטוקן. ⚠️ ``email_message_id``
+    מתקבל ומתעלמים ממנו: הוא אומר "המשימה הזאת נוצרה מהמייל הזה", וסוכן
+    חיצוני אינו יודע דבר על תיבת המייל.
+    """
+
+    external_id: str = Field(min_length=1, max_length=100)
+
+
+class ServiceClientOut(ORMModel):
+    """לקוח כפי שטוקן שירות רואה אותו: שם ומזהה, בלי טלפון, מייל וח״פ.
+
+    הסוכן צריך לתרגם שם ל-``client_id`` וזה הכול. כל שדה נוסף כאן הוא
+    מידע שדולף אם הטוקן דולף.
+    """
+
+    id: int
+    name: str
+    is_active: bool
+
+
+class ServiceLookupOut(ORMModel):
+    id: int
+    name: str
 
 
 class TaskStatusIn(BaseModel):

@@ -16,6 +16,7 @@ from .routers import (
     memory,
     projects,
     recurrences,
+    service,
     tasks,
 )
 
@@ -45,7 +46,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-for module in (auth, lookups, clients, projects, tasks, recurrences, memory, google, emails, bot):
+for module in (
+    auth, lookups, clients, projects, tasks, recurrences, memory, google, emails, bot, service
+):
     app.include_router(module.router)
 
 

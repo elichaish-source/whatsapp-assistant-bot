@@ -17,6 +17,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
 
+# המקורות שמשימה יכולה לבוא מהם. ``meeting-agent`` הוא סוכן הפגישות
+# (פרויקט נפרד) שדוחף לכאן את המשימות שאליחי קיבל על עצמו בפגישת לקוח.
+# זרם נפרד ולא ``claude`` כללי, כדי שאפשר יהיה לדעת מה הסוכן יצר, לספור,
+# ולנקות אחריו טעות בלי לפגוע במשימות אחרות
+TASK_SOURCES = ("whatsapp", "dashboard", "email", "claude", "meeting-agent")
+
 client_family_links = Table(
     "client_family_links",
     Base.metadata,
@@ -110,7 +116,7 @@ class Task(TimestampMixin, Base):
         CheckConstraint("status IN ('open', 'done')", name="task_status"),
         CheckConstraint("priority IN ('today', 'tomorrow', 'week', 'later')", name="task_priority"),
         CheckConstraint(
-            "source IN ('whatsapp', 'dashboard', 'email', 'claude')", name="task_source"
+            "source IN (" + ", ".join(f"'{s}'" for s in TASK_SOURCES) + ")", name="task_source"
         ),
     )
 
@@ -142,6 +148,11 @@ class Task(TimestampMixin, Base):
     # המייל שממנו נוצרה המשימה (שלב 4-5). ⚠️ **מזהה בלבד ולא תוכן** —
     # ממנו נבנה הקישור חזרה לג'ימייל, והמייל עצמו נקרא מגוגל בכל פעם
     email_message_id: Mapped[str | None] = mapped_column(String(100))
+    # מזהה חיצוני יציב של מי שיצר את המשימה, למשל
+    # ``meeting:שלמה-כהן:2026-12-01`` מסוכן הפגישות. ⚠️ **ייחודי** — זה מה
+    # שהופך כתיבה חוזרת לבלתי מזיקה: ריצה שנייה על אותה פגישה מקבלת את
+    # המשימה הקיימת ולא יוצרת שנייה. ריק בכל משימה שנוצרה כאן
+    external_id: Mapped[str | None] = mapped_column(String(100), unique=True)
 
 
 # --- כניסה לדשבורד ---
@@ -205,6 +216,34 @@ class BotMessage(Base):
     # בלוק הזיכרון המדויק שהוזרק לפרומפט. חובה לניפוי באגים: בלי זה
     # "למה הבוט החליט את זה?" הופך לשאלה בלי תשובה
     memory_used: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class ServiceToken(Base):
+    """טוקן של תוכנה שכותבת לכאן בלי אדם מול המסך.
+
+    הכניסה לדשבורד היא עוגיית סשן מקוד חד-פעמי בוואטסאפ, וזה בכוונה —
+    אבל סוכן חיצוני רץ כתהליך רקע בלי דפדפן ובלי טלפון, ולכן הוא צריך
+    דרך משלו. הטוקן מצומצם מאוד: ראה ``routers/service.py``.
+
+    ⚠️ **נשמר כ-hash ולא כטקסט.** הערך עצמו נראה פעם אחת, כשהוא נוצר.
+    """
+
+    __tablename__ = "service_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # למי הטוקן, כדי שיהיה אפשר לדעת מי כתב ולבטל נקודתית
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    # המקור שיוטבע על משימות שהטוקן הזה יוצר. ⚠️ **נגזר מהטוקן ולא
+    # מהגוף של הבקשה**, מאותו טעם שבגללו ``email`` נגזר ממזהה המייל:
+    # המקור צריך לשקף את מה שבאמת קרה ולא את מה שהוצהר
+    task_source: Mapped[str] = mapped_column(String(20), default="claude", nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # ביטול ולא מחיקה, כדי שיישאר תיעוד שהטוקן היה ומי ביטל אותו
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

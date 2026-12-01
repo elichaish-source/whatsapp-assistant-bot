@@ -6,13 +6,13 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Cookie, Depends, HTTPException, status
+from fastapi import Cookie, Depends, Header, HTTPException, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
-from .models import AuthSession, LoginCode
+from .models import TASK_SOURCES, AuthSession, LoginCode, ServiceToken
 
 SESSION_COOKIE = "session"
 CODE_RESEND_SECONDS = 60
@@ -132,3 +132,74 @@ def require_user(
     if phone is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "נדרשת כניסה")
     return phone
+
+
+# --- טוקן שירות: תוכנה שכותבת לכאן בלי אדם מול המסך ---
+
+SERVICE_TOKEN_BYTES = 32
+
+
+def create_service_token(db: Session, name: str, task_source: str = "claude") -> str:
+    """יוצר טוקן חדש ומחזיר את הערך הגלוי, **פעם אחת בלבד**.
+
+    הקורא אחראי להציג אותו למי שצריך ולא לשמור אותו בשום מקום אחר.
+    """
+    if task_source not in TASK_SOURCES:
+        raise ValueError(f"מקור לא מוכר: {task_source}")
+    token = secrets.token_urlsafe(SERVICE_TOKEN_BYTES)
+    db.add(
+        ServiceToken(
+            name=name,
+            token_hash=_hash(token),
+            task_source=task_source,
+            created_at=now(),
+        )
+    )
+    db.commit()
+    return token
+
+
+def revoke_service_token(db: Session, name: str) -> bool:
+    entry = db.scalar(select(ServiceToken).where(ServiceToken.name == name))
+    if not entry or entry.revoked_at is not None:
+        return False
+    entry.revoked_at = now()
+    db.commit()
+    return True
+
+
+def _bearer(header: str | None) -> str | None:
+    """מחלץ את הטוקן מכותרת Authorization. מחזיר None אם אין או לא Bearer."""
+    if not header:
+        return None
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer" or not value.strip():
+        return None
+    return value.strip()
+
+
+def require_service_token(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ServiceToken:
+    """מאמת טוקן שירות. **אינו מקבל עוגיית סשן, ולהפך.**
+
+    ההפרדה מכוונת: אדם מול המסך וסוכן רקע הם שני מסלולים עם הרשאות
+    שונות, ודלת אחת שמקבלת את שניהם הופכת כל טעות קטנה בה להרחבת
+    הרשאות של שניהם בבת אחת.
+    """
+    token = _bearer(authorization)
+    unauthorized = HTTPException(status.HTTP_401_UNAUTHORIZED, "טוקן שירות חסר או שגוי")
+    if not token:
+        raise unauthorized
+    digest = _hash(token)
+    entry = db.scalar(select(ServiceToken).where(ServiceToken.token_hash == digest))
+    # ההשוואה בזמן קבוע גם אחרי השליפה לפי hash: השליפה עצמה אינה חושפת
+    # את הטוקן, וההשוואה המפורשת היא מה שמונע הסקה מזמן התשובה
+    if not entry or not hmac.compare_digest(entry.token_hash, digest):
+        raise unauthorized
+    if entry.revoked_at is not None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "הטוקן בוטל")
+    entry.last_used_at = now()
+    db.commit()
+    return entry

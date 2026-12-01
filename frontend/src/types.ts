@@ -35,7 +35,7 @@ export interface Project {
 export type Priority = "today" | "tomorrow" | "week" | "later";
 
 // מאיפה המשימה הגיעה. email ו-claude שמורים לאינטגרציות הבאות
-export type TaskSource = "whatsapp" | "dashboard" | "email" | "claude";
+export type TaskSource = "whatsapp" | "dashboard" | "email" | "claude" | "meeting-agent";
 
 export interface Task {
   id: number;
@@ -67,6 +67,8 @@ export const SOURCE_ICONS: Record<TaskSource, string> = {
   dashboard: "🖥️",
   email: "✉️",
   claude: "✨",
+  // משימה שאליחי קיבל על עצמו בפגישת לקוח, מסוכן הפגישות
+  "meeting-agent": "🤝",
 };
 
 export const SOURCE_LABELS: Record<TaskSource, string> = {
@@ -74,6 +76,7 @@ export const SOURCE_LABELS: Record<TaskSource, string> = {
   dashboard: "נוצרה מהמערכת",
   email: "מהמייל",
   claude: "מקלוד",
+  "meeting-agent": "מסיכום פגישה",
 };
 
 export interface MemoryFact {
