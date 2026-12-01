@@ -337,18 +337,27 @@ def prepare_drafts(
     # פסק הדין מהגוף, לרובריקה בלבד. ⚠️ **זה מה שחוסם את המודל היקר**
     waiting = rubric(db, triaged)
     checked = 0
+    verdicts_made = 0
     for item in waiting:
         if checked >= PREPARE_PER_RUN:
             break
         ready = gmail.prepared_for(db, item.id)
         if ready and ready.needs_reply is not None:
             continue
+        # ⚠️ **התקרה סופרת ניסיונות ולא הצלחות.** אחרת תקלה מתמשכת
+        # הייתה מייצרת שליפה וקריאה למודל לכל מייל ברובריקה, בכל סבב
+        checked += 1
         try:
             mail = gmail.fetch_full(db, item.id)
-            gmail.remember_verdict(
-                db, item.id, item.thread_id, gmail.needs_reply_verdict(mail), moment
-            )
-            checked += 1
+            verdict = gmail.needs_reply_verdict(mail)
+            if verdict is None:
+                # ⚠️⚠️ **כשל אינו נשמר, ולכן הסבב הבא בודק שוב.** עד
+                # 26.11.2026 הוא נשמר כ"נבדק ויצא שלא", וחיתוך חולף
+                # **פסל את המייל לנצח** — הכלל הוא "פעם אחת לכל מייל
+                # אי פעם", והשורה במסד היא מה שאוכף אותו
+                continue
+            gmail.remember_verdict(db, item.id, item.thread_id, verdict, moment)
+            verdicts_made += 1
         except Exception:  # noqa: BLE001 - הכנה היא נוחות
             log.warning("פסק הדין ל-%s נכשל", item.id)
 
@@ -375,9 +384,12 @@ def prepare_drafts(
     # ⚠️ מה ששמור בשרת מוגבל בגיל, וזה חלק מההכרעה לשמור במסד
     gmail.purge_drafts(db, moment)
     if tasks_made or checked or replies_made:
+        # ⚠️ **הניסיונות והפסקי דין בנפרד:** שורה שאומרת "5 פסקי דין"
+        # בזמן שכולם נפלו היא בדיוק מה שהסתיר את החיתוך מול התיבה
         log.info(
-            "הוכנו מראש: %d משימות, %d פסקי דין, %d מענים",
+            "הוכנו מראש: %d משימות, %d פסקי דין מתוך %d ניסיונות, %d מענים",
             tasks_made,
+            verdicts_made,
             checked,
             replies_made,
         )
