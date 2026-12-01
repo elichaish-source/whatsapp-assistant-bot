@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { api } from "./api";
 import { LookupsProvider } from "./lookups";
+import Calendar from "./pages/Calendar";
 import ClientDetail from "./pages/ClientDetail";
 import Clients from "./pages/Clients";
 import ComingSoon from "./pages/ComingSoon";
@@ -12,6 +13,7 @@ import Projects from "./pages/Projects";
 import Recurring from "./pages/Recurring";
 import Settings from "./pages/Settings";
 import Tasks from "./pages/Tasks";
+import WhatsApp from "./pages/WhatsApp";
 
 const NAV = [
   { to: "/tasks", label: "משימות" },
@@ -21,7 +23,8 @@ const NAV = [
   { to: "/memory", label: "זיכרון" },
   { to: "/finance", label: "כספים", soon: true },
   { to: "/mail", label: "מיילים" },
-  { to: "/whatsapp", label: "וואטסאפ", soon: true },
+  { to: "/calendar", label: "יומן" },
+  { to: "/whatsapp", label: "וואטסאפ" },
   { to: "/vault", label: "כספת", soon: true },
   { to: "/settings", label: "הגדרות" },
 ];
@@ -77,6 +80,8 @@ export default function App() {
             <Route path="/recurring" element={<Recurring />} />
             <Route path="/memory" element={<Memory />} />
             <Route path="/mail" element={<Mail />} />
+            <Route path="/calendar" element={<Calendar />} />
+            <Route path="/whatsapp" element={<WhatsApp />} />
             <Route path="/settings" element={<Settings />} />
             {NAV.filter((n) => n.soon).map((n) => (
               <Route key={n.to} path={n.to} element={<ComingSoon title={n.label} />} />

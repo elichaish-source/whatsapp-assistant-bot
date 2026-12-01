@@ -39,6 +39,17 @@ def connected(db, monkeypatch):
     db.rollback()
 
 
+@pytest.fixture(autouse=True)
+def no_thread_reads(monkeypatch):
+    """⚠️ הרובריקה «דורש מענה» היא קריאת רשת לכל שרשור.
+
+    ברירת המחדל בבדיקות היא "אף אחד אינו מחכה לי", כדי ששום בדיקה
+    קיימת לא תפנה לגוגל בלי כוונה. מי שבודק את הרובריקה מחליף את זה.
+    """
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: set())
+    gmail.clear_tail_cache()
+
+
 def mail(number: int, address: str = "dani@example.com", **extra):
     """⚠️ מייל של **היום**, ולא תאריך קבוע.
 
@@ -75,21 +86,29 @@ def full(number: int = 1, body: str = "שלום, מצרף את החוזה.", **e
 
 
 def listed(monkeypatch, items, verdicts=None):
-    """מחליפה את הרשימה ואת הסיווג. ברירת המחדל: הכול חשוב."""
-    monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: items)
+    """מחליפה את הרשימה ואת הסיווג. ברירת המחדל: הכול חשוב.
+
+    ‏``verdicts`` הוא ``{id: (relevant, line)}``, ואפשר שלישי —
+    ‏``needs_reply`` של המודל. ⚠️ **הוא אינו מה שקובע את הרובריקה**:
+    זו ``pending_on_you``, והבדלה הזאת היא ההכרעה מ-26.11.2026.
+    """
     decide = verdicts or {}
+
+    def one(item, client_emails):
+        row = decide.get(item.id) or (True, "")
+        return gmail.Triaged(
+            email=item,
+            relevant=row[0],
+            line=row[1] or f"תיאור {item.id}",
+            needs_reply=bool(row[2]) if len(row) > 2 else False,
+            forced=item.sender_email.lower() in (client_emails or set()),
+        )
+
+    monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: items)
     monkeypatch.setattr(
         gmail,
         "triage",
-        lambda emails, client_emails=None: [
-            gmail.Triaged(
-                email=item,
-                relevant=decide.get(item.id, (True, ""))[0],
-                line=decide.get(item.id, (True, ""))[1] or f"תיאור {item.id}",
-                forced=item.sender_email.lower() in (client_emails or set()),
-            )
-            for item in emails
-        ],
+        lambda emails, client_emails=None: [one(item, client_emails) for item in emails],
     )
 
 
@@ -198,10 +217,21 @@ def test_attachment_names_and_the_quoted_note_reach_the_screen(client, connected
     monkeypatch.setattr(
         gmail,
         "fetch_full",
-        lambda db, mid: full(1, attachments=["חוזה.pdf", "נספח.docx"], quoted_removed=True),
+        lambda db, mid: full(
+            1,
+            attachments=[
+                gmail.Attachment(id="a1", name="חוזה.pdf", mime="application/pdf", size=2048),
+                gmail.Attachment(id="a2", name="נספח.docx"),
+            ],
+            quoted_removed=True,
+        ),
     )
     body = client.get("/api/emails/gid-1").json()
-    assert body["attachments"] == ["חוזה.pdf", "נספח.docx"]
+    # ⚠️ **מזהה ולא רק שם**: בלעדיו המסך יכול להציג ולא להוריד, וזו
+    # בדיוק הייתה התלונה ב-26.11.2026
+    assert [one["name"] for one in body["attachments"]] == ["חוזה.pdf", "נספח.docx"]
+    assert body["attachments"][0]["id"] == "a1"
+    assert body["attachments"][0]["size"] == 2048
     assert body["quoted_removed"] is True
 
 
@@ -373,7 +403,7 @@ def test_the_warmup_classifies_the_inbox_ahead_of_time(db, connected, monkeypatc
     monkeypatch.setattr(
         gmail, "triage", lambda emails, client_emails=None: calls.append(len(emails)) or []
     )
-    assert reminders.warm_mail_screen(db) is True
+    assert reminders.warm_mail_screen(db) is not None
     assert calls == [2]
 
 
@@ -387,9 +417,9 @@ def test_the_warmup_does_not_run_on_every_tick(db, connected, monkeypatch):
     monkeypatch.setattr(
         gmail, "triage", lambda emails, client_emails=None: calls.append(1) or []
     )
-    assert reminders.warm_mail_screen(db) is True
-    assert reminders.warm_mail_screen(db) is False
-    assert reminders.warm_mail_screen(db) is False
+    assert reminders.warm_mail_screen(db) is not None
+    assert reminders.warm_mail_screen(db) is None
+    assert reminders.warm_mail_screen(db) is None
     assert len(calls) == 1
 
 
@@ -401,9 +431,9 @@ def test_the_warmup_runs_again_once_the_interval_passed(db, connected, monkeypat
     monkeypatch.setattr(
         gmail, "triage", lambda emails, client_emails=None: calls.append(1) or []
     )
-    assert reminders.warm_mail_screen(db) is True
+    assert reminders.warm_mail_screen(db) is not None
     later = now() + reminders.WARM_EVERY + timedelta(seconds=1)
-    assert reminders.warm_mail_screen(db, later) is True
+    assert reminders.warm_mail_screen(db, later) is not None
     assert len(calls) == 2
 
 
@@ -421,7 +451,7 @@ def test_without_a_google_connection_nothing_is_warmed(db, monkeypatch):
     monkeypatch.setattr(
         gmail, "list_screen", lambda *a, **k: pytest.fail("אין לפנות לגוגל בלי חיבור")
     )
-    assert reminders.warm_mail_screen(db) is False
+    assert reminders.warm_mail_screen(db) is None
 
 
 def test_an_empty_inbox_does_not_call_the_model(db, connected, monkeypatch):
@@ -429,7 +459,9 @@ def test_an_empty_inbox_does_not_call_the_model(db, connected, monkeypatch):
 
     monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: [])
     monkeypatch.setattr(gmail, "triage", lambda *a, **k: pytest.fail("אין מה לסווג"))
-    assert reminders.warm_mail_screen(db) is False
+    # ⚠️ רשימה ריקה ולא None: הסבב **כן** רץ, פשוט אין מה לסווג.
+    # ‏None שמור ל"לא רץ הפעם", ועליו הלולאה מדלגת
+    assert reminders.warm_mail_screen(db) == []
 
 
 def test_a_failed_warmup_does_not_retry_immediately(db, connected, monkeypatch):
@@ -446,7 +478,7 @@ def test_a_failed_warmup_does_not_retry_immediately(db, connected, monkeypatch):
     with pytest.raises(gmail.GmailError):
         reminders.warm_mail_screen(db)
     # הסבב הבא אינו מנסה שוב מיד
-    assert reminders.warm_mail_screen(db) is False
+    assert reminders.warm_mail_screen(db) is None
     assert len(calls) == 1
 
 
@@ -848,3 +880,726 @@ def test_replying_requires_a_login(anon, connected, no_send):
     assert anon.post("/api/emails/gid-1/reply", json={"body": "טקסט"}).status_code == 401
     assert anon.get("/api/emails/gid-1/reply-draft").status_code == 401
     assert no_send == []
+
+
+# --- הכנת טיוטות מראש ---
+#
+# ⚠️⚠️ הבדיקות כאן שומרות על מה שמגביל את העלות. בלי "טיוטה אחת לכל
+# מייל, אי פעם", המנגנון הזה מייצר מחדש טיוטת Opus לכל מייל בתיבה בכל
+# סבב — מאות פעמים ביום.
+
+
+@pytest.fixture
+def no_models(monkeypatch):
+    """סופר קריאות למודל, בלי לקרוא לו."""
+    calls = {"task": 0, "reply": 0, "verdict": 0, "verdict_says": True}
+
+    def task(mail):
+        calls["task"] += 1
+        return gmail.TaskDraft(title="לעשות", due_date="", summary="")
+
+    def reply(mail, block=""):
+        calls["reply"] += 1
+        return [gmail.ReplyOption(label="מאשר", text="בסדר")]
+
+    def verdict(mail):
+        calls["verdict"] += 1
+        return calls["verdict_says"]
+
+    monkeypatch.setattr(gmail, "task_draft", task)
+    monkeypatch.setattr(gmail, "reply_suggestions", reply)
+    monkeypatch.setattr(gmail, "needs_reply_verdict", verdict)
+    monkeypatch.setattr(gmail, "fetch_full", lambda db_, mid: full(1))
+    return calls
+
+
+def triaged_as(monkeypatch, rows, needs_reply_ids=(), awaiting=True):
+    """מחליפה רשימה, סיווג ועובדת «מחכה לי».
+
+    ⚠️ ``awaiting`` הוא **עובדה** ולא המודל: מאז 26.11.2026 הרובריקה
+    נקבעת ממנו, ו-``needs_reply`` של הסיווג אינו מכניס לשם אף אחד.
+    """
+    monkeypatch.setattr(gmail, "list_screen", lambda *a, **k: rows)
+    monkeypatch.setattr(
+        gmail,
+        "triage",
+        lambda emails, client_emails=None: [
+            gmail.Triaged(
+                email=item,
+                relevant=True,
+                line="שורה",
+                needs_reply=item.id in needs_reply_ids,
+            )
+            for item in emails
+        ],
+    )
+    monkeypatch.setattr(
+        gmail,
+        "pending_on_you",
+        lambda db_, items: {one.id for one in items} if awaiting else set(),
+    )
+
+
+def test_a_task_draft_is_prepared_for_a_new_mail(db, connected, monkeypatch, no_models):
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    assert reminders.prepare_drafts(db)[0] == 1
+    assert no_models["task"] == 1
+
+
+def test_the_same_mail_is_never_prepared_twice(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ זה מה שמגביל את העלות. בלי זה כל סבב מכין הכול מחדש."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    reminders.prepare_drafts(db)
+    reminders.prepare_drafts(db)
+    reminders.prepare_drafts(db)
+    assert no_models["task"] == 1
+
+
+def test_a_restart_does_not_cause_a_second_preparation(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ **זה הבאג שהשלב הזה תיקן, מהכיוון ההפוך.**
+
+    עד 26.11.2026 הטיוטות היו בזיכרון התהליך וחותמת במסד מנעה הכנה
+    מחדש — ולכן פריסה מחקה הכול, והחותמת דאגה שזה לא יוכן שוב לנצח.
+    מול התיבה האמיתית נמדדה **טיוטת מענה אחת ב-24 שעות**. עכשיו
+    ``email_drafts`` היא גם מה שמוכן וגם ההוכחה ששולם עליו, ולכן
+    הפעלה מחדש אינה מכינה שוב **וגם אינה מאבדת כלום**.
+
+    ⚠️ ``SessionLocal`` חדש הוא מה שמדמה תהליך חדש.
+    """
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    reminders.prepare_drafts(db)
+    with SessionLocal() as fresh:
+        reminders.prepare_drafts(fresh)
+    assert no_models["task"] == 1
+    # ⚠️ וגם לא אבד: הטיוטה עדיין שם אחרי ה"הפעלה מחדש"
+    assert gmail.prepared_for(db, "gid-1").task is not None
+
+
+def test_a_mail_without_a_row_is_prepared(db, connected, monkeypatch, no_models):
+    """⚠️ מה שקובע הוא קיום השורה במסד, ולא חותמת זמן.
+
+    החותמת היא מה שגרם למייל ישן לא לקבל טיוטה לעולם — גם כשהיא
+    נמחקה מהזיכרון.
+    """
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    reminders.prepare_drafts(db)
+    triaged_as(monkeypatch, [mail(2)])
+    assert reminders.prepare_drafts(db)[0] == 1
+    assert no_models["task"] == 2
+
+
+def test_replies_are_prepared_only_at_the_chosen_hours(db, connected, monkeypatch, no_models):
+    """⚠️ המענה יקר פי חמישים מהמשימה, ולכן אינו רץ בכל סבב."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+
+    at_nine = now().astimezone(IL).replace(hour=9, minute=0)
+    assert reminders.prepare_drafts(db, moment=at_nine)[1] == 0
+    assert no_models["reply"] == 0
+    # ⚠️ פסק הדין כן נבדק בשעה שאינה שעת הכנה: הוא זול, והוא מה
+    # שקובע מי בכלל יקבל ניסוח
+    assert no_models["verdict"] == 1
+
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    assert reminders.prepare_drafts(db, moment=at_seven)[1] == 1
+    assert no_models["reply"] == 1
+    # ⚠️ ולא נבדק שוב: ``checked_at`` שמור
+    assert no_models["verdict"] == 1
+
+
+def test_a_mail_that_needs_no_reply_gets_no_reply_draft(db, connected, monkeypatch, no_models):
+    """⚠️ חשבונית חשובה, אבל עונים עליה בתשלום ולא במילים."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    no_models["verdict_says"] = False
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    reminders.prepare_drafts(db, moment=at_seven)
+    assert no_models["reply"] == 0
+    # אבל טיוטת המשימה כן הוכנה
+    assert no_models["task"] == 1
+
+
+def test_a_mail_nobody_is_waiting_on_gets_no_verdict_and_no_reply(
+    db, connected, monkeypatch, no_models
+):
+    """⚠️⚠️ **הרובריקה היא מה שחוסם את שני המודלים.**
+
+    מייל שאני כתבתי בו אחרון אינו מחכה לתשובה ממני, ולכן אין טעם
+    לשאול עליו את הגוף ואין טעם לנסח לו תשובה. טיוטת המשימה כן
+    מוכנה — היא זולה פי חמישים, והיא שימושית לכל מייל חשוב.
+    """
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)], awaiting=False)
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    reminders.prepare_drafts(db, moment=at_seven)
+    assert no_models["verdict"] == 0
+    assert no_models["reply"] == 0
+    assert no_models["task"] == 1
+
+
+def test_one_round_does_not_prepare_without_limit(db, connected, monkeypatch, no_models):
+    """⚠️ תקרה לסבב, כמו בהתראות: סבב אחד לא ייצר עשרות קריאות.
+
+    ⚠️ **והוא גם אינו מוותר** — הסבב הבא ממשיך מאיפה שנעצר.
+    """
+    from app.bot import reminders
+
+    monkeypatch.setattr(reminders, "PREPARE_PER_RUN", 2)
+    triaged_as(monkeypatch, [mail(number) for number in range(1, 6)])
+    assert reminders.prepare_drafts(db)[0] == 2
+    assert reminders.prepare_drafts(db)[0] == 2
+    assert reminders.prepare_drafts(db)[0] == 1
+    assert no_models["task"] == 5
+
+
+def test_without_a_google_connection_nothing_is_prepared(db, monkeypatch, no_models):
+    from app.bot import reminders
+
+    monkeypatch.setattr(
+        gmail, "list_screen", lambda *a, **k: pytest.fail("אין לפנות לגוגל בלי חיבור")
+    )
+    assert reminders.prepare_drafts(db) == (0, 0)
+
+
+def test_a_failed_preparation_never_touches_the_reminders(db, connected, monkeypatch):
+    """⚠️ ההכנה היא נוחות ולא תלות."""
+    from app.bot import reminders
+
+    monkeypatch.setattr(
+        gmail, "list_screen", lambda *a, **k: (_ for _ in ()).throw(gmail.GmailError("רשת"))
+    )
+    reminders._tick()
+
+
+def test_the_prepared_draft_is_served_without_calling_the_model(
+    client, connected, monkeypatch, no_models
+):
+    """הלחיצה מגישה את מה שהוכן, ולא מכינה מחדש."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    reminders.prepare_drafts(db=SessionLocal())
+    before = no_models["task"]
+    assert client.get("/api/emails/gid-1/task-draft").status_code == 200
+    assert no_models["task"] == before
+
+
+def test_a_mail_without_a_prepared_draft_still_works(client, connected, monkeypatch, no_models):
+    """⚠️ נוחות ולא תנאי: בלי הכנה, הלחיצה מכינה בזמן אמת."""
+    assert client.get("/api/emails/gid-9/task-draft").status_code == 200
+    assert no_models["task"] == 1
+
+
+def test_the_reply_draft_reports_when_it_was_prepared(client, connected, monkeypatch, no_models):
+    """המשתמש צריך לדעת שהוא קורא טקסט שנכתב לפני כמה שעות."""
+    monkeypatch.setattr(
+        gmail,
+        "reply_target",
+        lambda db_, mid: gmail.ReplyTarget(to="a@b.com", subject="Re: x", thread_id="t"),
+    )
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh, "gid-1", now(), replies=[gmail.ReplyOption(label="מאשר", text="בסדר")]
+        )
+    body = client.get("/api/emails/gid-1/reply-draft").json()
+    assert body["prepared_at"] is not None
+    assert no_models["reply"] == 0
+
+
+def test_a_fresh_reply_draft_has_no_prepared_at(client, connected, monkeypatch, no_models):
+    monkeypatch.setattr(
+        gmail,
+        "reply_target",
+        lambda db_, mid: gmail.ReplyTarget(to="a@b.com", subject="Re: x", thread_id="t"),
+    )
+    body = client.get("/api/emails/gid-1/reply-draft").json()
+    assert body["prepared_at"] is None
+    assert no_models["reply"] == 1
+
+
+def test_the_configured_hours_are_read_from_settings(monkeypatch):
+    from app.bot import reminders
+
+    monkeypatch.setattr(gmail.get_settings(), "reply_prepare_hours", "7,12,17")
+    assert reminders._prepare_hours() == {7, 12, 17}
+    monkeypatch.setattr(gmail.get_settings(), "reply_prepare_hours", "6, 18 ,99,לא")
+    assert reminders._prepare_hours() == {6, 18}
+
+
+def test_the_preparation_does_not_fetch_the_mailbox_on_every_tick(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ באג שנתפס לפני שהגיע לשימוש: ההכנה רצה בכל טיק (כל 30
+    שניות) ושלפה את התיבה מגוגל בעצמה — שליפה מלאה פעמיים בדקה.
+
+    עכשיו החימום מחזיר את השורות המסווגות וההכנה רוכבת עליהן, ולכן
+    הלולאה פונה לגוגל רק כשהחימום באמת רץ (פעם ב-20 דקות).
+    """
+    from app.bot import reminders
+
+    fetches = []
+
+    def counted(db_, scope, *a, **k):
+        fetches.append(scope)
+        return [mail(1)]
+
+    monkeypatch.setattr(gmail, "list_screen", counted)
+    monkeypatch.setattr(
+        gmail,
+        "triage",
+        lambda emails, client_emails=None: [
+            gmail.Triaged(email=item, relevant=True, line="שורה") for item in emails
+        ],
+    )
+    reminders.reset_warm_clock()
+    reminders._tick()
+    reminders._tick()
+    reminders._tick()
+    # שלושה טיקים, שליפה אחת
+    assert len(fetches) == 1
+
+
+def test_the_warmup_hands_its_rows_to_the_preparation(db, connected, monkeypatch, no_models):
+    """⚠️ שליפה אחת לשניהם, ולא אחת לכל אחד."""
+    from app.bot import reminders
+
+    triaged_as(monkeypatch, [mail(1)])
+    reminders.reset_warm_clock()
+    rows = reminders.warm_mail_screen(db)
+    assert rows and len(rows) == 1
+    # ההכנה מקבלת אותן ואינה שולפת שוב
+    monkeypatch.setattr(
+        gmail, "list_screen", lambda *a, **k: pytest.fail("אין לשלוף שוב")
+    )
+    assert reminders.prepare_drafts(db, rows)[0] == 1
+
+
+# --- סיכום והתראות (שלב 4-6) ---
+#
+# ⚠️ ההודעות האלה יוזמות, ולכן מגיעות בלי צליל עד שהבוט יעבור למספר
+# משלו. המשתמש בחר במודע לבנות בכל זאת (24.11.2026).
+
+
+def counts(week=29, today=4, important=2):
+    return gmail.InboxCounts(week=week, today=today, important_today=important)
+
+
+def waiting(thread="th-1", who="dani@example.com", days=4):
+    return gmail.Waiting(thread_id=thread, who=who, days=days)
+
+
+@pytest.fixture
+def digest_ready(monkeypatch, connected):
+    """הכול מוכן לסיכום, בלי לפנות לגוגל."""
+    from app.bot import reminders
+
+    monkeypatch.setattr(gmail, "inbox_counts", lambda db_: counts())
+    monkeypatch.setattr(gmail, "waiting_for_you", lambda db_, me, days=3: [])
+    monkeypatch.setattr(gmail, "awaiting_reply", lambda db_, me, days=3: [])
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: 7)
+
+
+def at_seven():
+    return now().astimezone(IL).replace(hour=7, minute=0, second=0, microsecond=0)
+
+
+def test_the_digest_is_numbers_only(db, digest_ready, sent):
+    """⚠️⚠️ ההכרעה של 4-6: סיכום = מספרים, בלי נושא ובלי שולח.
+
+    מי שרוצה פירוט פותח את המסך.
+    """
+    from app.bot import reminders
+
+    assert reminders.send_mail_digest(db, at_seven()) == 1
+    body = sent[-1][1]
+    assert "29" in body and "4" in body
+    # שום שם, שום נושא
+    assert "@" not in body
+
+
+def test_the_digest_goes_out_once_a_day(db, digest_ready, sent):
+    """⚠️ הלולאה רצה כל 30 שניות. בלי חותמת, הסיכום היה יוצא 120 פעמים."""
+    from app.bot import reminders
+
+    assert reminders.send_mail_digest(db, at_seven()) == 1
+    assert reminders.send_mail_digest(db, at_seven()) == 0
+    assert reminders.send_mail_digest(db, at_seven().replace(minute=59)) == 0
+    assert len(sent) == 1
+
+
+def test_the_digest_does_not_go_out_at_other_hours(db, digest_ready, sent):
+    from app.bot import reminders
+
+    assert reminders.send_mail_digest(db, at_seven().replace(hour=11)) == 0
+    assert sent == []
+
+
+def test_an_alert_names_who_and_how_long(db, connected, monkeypatch, sent):
+    from app.bot import reminders
+
+    monkeypatch.setattr(gmail, "inbox_counts", lambda db_: counts())
+    monkeypatch.setattr(gmail, "waiting_for_you", lambda db_, me, days=3: [waiting()])
+    monkeypatch.setattr(gmail, "awaiting_reply", lambda db_, me, days=3: [])
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: 7)
+
+    reminders.send_mail_digest(db, at_seven())
+    alert = sent[-1][1]
+    assert "dani@example.com" in alert
+    assert "4" in alert
+    assert "מחכה לתשובה ממך" in alert
+
+
+def test_the_same_thread_is_alerted_once_and_never_again(db, connected, monkeypatch, sent):
+    """⚠️⚠️ בלי זה הבוט מתריע על אותו שרשור כל יום לנצח, והמשתמש
+    מפסיק לקרוא את ההתראות — וזה הכשל שהורג את כל היכולת."""
+    from app.bot import reminders
+
+    monkeypatch.setattr(gmail, "inbox_counts", lambda db_: counts())
+    monkeypatch.setattr(gmail, "waiting_for_you", lambda db_, me, days=3: [waiting()])
+    monkeypatch.setattr(gmail, "awaiting_reply", lambda db_, me, days=3: [])
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: 7)
+
+    assert reminders.send_mail_digest(db, at_seven()) == 2
+    # למחרת: הסיכום יוצא שוב, ההתראה לא
+    tomorrow = at_seven() + timedelta(days=1)
+    assert reminders.send_mail_digest(db, tomorrow) == 1
+
+
+def test_the_two_directions_are_tracked_separately(db, connected, monkeypatch, sent):
+    """אותו שרשור יכול להיות גם "מחכה לך" וגם "לא ענו לך" בזמנים שונים."""
+    from app.bot import reminders
+
+    monkeypatch.setattr(gmail, "inbox_counts", lambda db_: counts())
+    monkeypatch.setattr(gmail, "waiting_for_you", lambda db_, me, days=3: [waiting("th-9")])
+    monkeypatch.setattr(gmail, "awaiting_reply", lambda db_, me, days=3: [waiting("th-9")])
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: 7)
+    # סיכום + שתי התראות על אותו שרשור, בשני כיוונים
+    assert reminders.send_mail_digest(db, at_seven()) == 3
+
+
+def test_without_a_google_connection_no_digest(db, monkeypatch, sent):
+    from app.bot import reminders
+
+    monkeypatch.setattr(
+        gmail, "inbox_counts", lambda db_: pytest.fail("אין לפנות לגוגל בלי חיבור")
+    )
+    assert reminders.send_mail_digest(db, at_seven()) == 0
+
+
+def test_a_failed_digest_never_touches_the_reminders(db, connected, monkeypatch):
+    """⚠️ הסיכום הוא נוחות ולא תלות."""
+    from app.bot import reminders
+
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: now().astimezone(IL).hour)
+    monkeypatch.setattr(
+        gmail, "inbox_counts", lambda db_: (_ for _ in ()).throw(gmail.GmailError("רשת"))
+    )
+    reminders._tick()
+
+
+def test_the_alert_window_is_three_days_both_ways():
+    """⚠️ שלושה ימים לשני הכיוונים — הוכרע 23.11.2026, ושינה את
+    מה שנקבע ב-17.11 (יומיים לכיוון אחד, ארבעה לשני)."""
+    assert gmail.ALERT_DAYS == 3
+
+
+def test_the_digest_text_says_where_the_detail_is():
+    """הבוט מצטמצם: הוא נותן מספר ומפנה למסך."""
+    body = reminders_digest_text()
+    assert "מסך" in body
+
+
+def reminders_digest_text():
+    from app.bot import reminders
+
+    return reminders.digest_text(counts(), [], [])
+
+
+# --- מה שנתפס מול התיבה האמיתית ---
+
+
+def test_at_most_a_handful_of_alerts_per_run(db, connected, monkeypatch, sent):
+    """⚠️⚠️ מול התיבה האמיתית נמצאו 22 שרשורים שאיש לא ענה בהם, וכולם
+    היו יוצאים ברצף. מי שמקבל 22 הודעות וואטסאפ קורא אפס מהן."""
+    from app.bot import reminders
+
+    many = [waiting(f"th-{n}", f"a{n}@b.com", 5 + n) for n in range(22)]
+    monkeypatch.setattr(gmail, "inbox_counts", lambda db_: counts())
+    monkeypatch.setattr(gmail, "waiting_for_you", lambda db_, me, days=3: [])
+    monkeypatch.setattr(gmail, "awaiting_reply", lambda db_, me, days=3: many)
+    monkeypatch.setattr(reminders, "_digest_hour", lambda: 7)
+
+    out = reminders.send_mail_digest(db, at_seven())
+    # סיכום אחד, ולא יותר מהתקרה של ההתראות
+    assert out <= 1 + gmail.ALERT_PER_RUN
+    assert gmail.ALERT_PER_RUN <= 6
+
+
+def test_an_old_thread_is_history_and_not_an_alert():
+    """⚠️ שרשור בן חודש שאיש לא ענה בו אינו חדשות. מול התיבה נמצאו
+    כאלה בני 27 ימים."""
+    assert gmail.ALERT_MAX_DAYS <= 30
+    assert gmail.ALERT_MAX_DAYS > gmail.ALERT_DAYS
+
+
+def test_an_alert_without_a_name_still_reads_well(db):
+    """מול התיבה היה שרשור אחד שבו לא נמצאה כתובת לצד השני."""
+    from app.bot import reminders
+
+    text = reminders.alert_text(gmail.Waiting(thread_id="t", who="", days=4), "silent")
+    assert "מישהו" in text
+    assert "4" in text
+
+
+def test_the_count_does_not_use_googles_estimate(db, connected, monkeypatch):
+    """⚠️⚠️ ``resultSizeEstimate`` החזיר 201 לשלוש שאילתות שונות מול
+    התיבה האמיתית, כולל "היום". סיכום שכולו מספרים חייב מספרים נכונים.
+    """
+    seen = []
+
+    def spy(db_, query, limit):
+        seen.append(query)
+        return ["a", "b", "c"]
+
+    monkeypatch.setattr(gmail, "_message_ids", spy)
+    monkeypatch.setattr(
+        gmail, "_get", lambda *a, **k: pytest.fail("אין להשתמש ב-resultSizeEstimate")
+    )
+    result = gmail.inbox_counts(db)
+    assert result.week == 3
+    assert len(seen) == 3
+
+
+# --- הורדת קובץ מצורף (26.11.2026) ---
+
+
+def test_an_attachment_can_actually_be_downloaded(client, connected, monkeypatch):
+    """⚠️⚠️ **שם קובץ לבדו אינו "להראות קבצים מצורפים".**
+
+    עד 26.11.2026 המסך הציג שם ולא היה שום נתיב להוריד בו את הקובץ.
+    """
+    found = gmail.Attachment(id="a1", name="קבלה.pdf", mime="application/pdf", size=9)
+    monkeypatch.setattr(gmail, "fetch_attachment", lambda db, mid, aid: (found, b"PDF-BYTES"))
+    res = client.get("/api/emails/gid-1/attachments/a1")
+    assert res.status_code == 200
+    assert res.content == b"PDF-BYTES"
+    assert res.headers["content-type"] == "application/pdf"
+    # ⚠️ ``filename*`` בקידוד UTF-8, כי השמות כאן בעברית
+    assert "filename*=UTF-8''" in res.headers["content-disposition"]
+
+
+def test_the_file_name_comes_from_the_mail_and_not_from_the_url(client, connected, monkeypatch):
+    """⚠️⚠️ **בקשה אינה יכולה להכתיב שם קובץ.**
+
+    אחרת היה אפשר להזריק דרכה כותרת תגובה, או להגיש PDF בשם ``.exe``.
+    ⚠️ **ונתיב בתוך השם מנוקה** — בדואר אמיתי נמצא ``/TempLogo/7017900_3.jpg``.
+    """
+    nasty = gmail.Attachment(id="a1", name="/TempLogo/דוח\r\nX-Injected: 1.pdf")
+    monkeypatch.setattr(gmail, "fetch_attachment", lambda db, mid, aid: (nasty, b"X"))
+    res = client.get("/api/emails/gid-1/attachments/a1")
+    assert res.status_code == 200
+    header = res.headers["content-disposition"]
+    assert "\n" not in header and "\r" not in header
+    assert "TempLogo" not in header
+    assert "x-injected" not in {name.lower() for name in res.headers}
+
+
+def test_a_file_that_is_not_in_the_mail_is_a_404(client, connected, monkeypatch):
+    def missing(db, mid, aid):
+        raise FileNotFoundError(aid)
+
+    monkeypatch.setattr(gmail, "fetch_attachment", missing)
+    assert client.get("/api/emails/gid-1/attachments/nope").status_code == 404
+
+
+def test_downloading_needs_a_user(client, monkeypatch):
+    monkeypatch.setattr(
+        gmail, "fetch_attachment", lambda db, mid, aid: (gmail.Attachment(id="a", name="x"), b"")
+    )
+    client.cookies.clear()
+    assert client.get("/api/emails/gid-1/attachments/a1").status_code == 401
+
+
+# --- הרובריקה «דורש מענה» (שלב 4-7) ---
+#
+# ⚠️⚠️ מה שהבדיקות כאן שומרות עליו: **שהרובריקה היא עובדה**. מול התיבה
+# האמיתית הסיווג של המודל — שרץ על כותרת ועל snippet — סימן
+# ``needs_reply`` על מייל אחד מתוך 23, ולכן רובריקה שנבנית עליו ריקה
+# כמעט לגמרי. זה נמדד, ולא הונח.
+
+
+def test_the_rubric_is_the_fact_and_not_the_model(client, connected, monkeypatch):
+    """מייל שההודעה האחרונה בשרשור שלו אינה ממני נכנס לרובריקה."""
+    listed(monkeypatch, [mail(1), mail(2)])
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: {"gid-1"})
+
+    body = client.get("/api/emails").json()
+    rows = {item["id"]: item for item in body["items"]}
+    assert rows["gid-1"]["awaiting"] is True
+    assert rows["gid-2"]["awaiting"] is False
+    # ⚠️ והמונה נספר בשרת, כדי שלא ייפרד ממה שהלשונית מציגה
+    assert body["awaiting"] == 1
+
+
+def test_the_model_flag_does_not_put_anything_in_the_rubric(client, connected, monkeypatch):
+    """⚠️⚠️ ``needs_reply`` של המודל נשאר גלולה על השורה ולא יותר.
+
+    זו ההכרעה מ-26.11.2026: אחרי שנמדד שהוא מסמן 1 מתוך 23, הוא אינו
+    מה שקובע מה נראה.
+    """
+    listed(monkeypatch, [mail(1)], verdicts={"gid-1": (True, "שורה", True)})
+    monkeypatch.setattr(gmail, "pending_on_you", lambda db_, rows: set())
+
+    body = client.get("/api/emails").json()
+    assert body["items"][0]["needs_reply"] is True
+    assert body["items"][0]["awaiting"] is False
+    assert body["awaiting"] == 0
+
+
+def test_the_rubric_is_asked_only_about_important_mail(client, connected, monkeypatch):
+    """⚠️ זו קריאת רשת לכל שרשור, ומייל שהסינון דחה אינו מעניין."""
+    listed(
+        monkeypatch,
+        [mail(1), mail(2)],
+        verdicts={"gid-1": (True, "שורה", False), "gid-2": (False, "פרסומת", False)},
+    )
+    asked: list[str] = []
+
+    def spy(db_, rows):
+        asked.extend(one.id for one in rows)
+        return set()
+
+    monkeypatch.setattr(gmail, "pending_on_you", spy)
+    assert client.get("/api/emails").status_code == 200
+    assert asked == ["gid-1"]
+
+
+def test_a_failure_to_read_threads_does_not_break_the_list(client, connected, monkeypatch):
+    """⚠️ הרובריקה היא תוספת ולא הרשימה. כשל שלה אינו מפיל את המסך."""
+    listed(monkeypatch, [mail(1)])
+
+    def boom(db_, rows):
+        raise gmail.GmailError("רשת")
+
+    monkeypatch.setattr(gmail, "pending_on_you", boom)
+    body = client.get("/api/emails").json()
+    assert body["awaiting"] == 0
+    assert len(body["items"]) == 1
+
+
+def test_a_ready_wording_is_announced_in_the_list(client, connected, monkeypatch, db):
+    """המסך אומר מראש מי ייפתח מיד, כדי שההמתנה לא תהיה הפתעה."""
+    listed(monkeypatch, [mail(1), mail(2)])
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh, "gid-1", now(), replies=[gmail.ReplyOption(label="מאשר", text="בסדר")]
+        )
+    rows = {item["id"]: item for item in client.get("/api/emails").json()["items"]}
+    assert rows["gid-1"]["draft_ready"] is True
+    assert rows["gid-2"]["draft_ready"] is False
+
+
+def test_sending_a_reply_throws_away_what_was_prepared(client, connected, monkeypatch, db):
+    """⚠️⚠️ מרגע שעניתי, ניסוח מוכן אינו מיותר אלא **מטעה** — ותוכן
+    שאין בו צורך אינו נשמר."""
+    monkeypatch.setattr(
+        gmail,
+        "send_reply",
+        lambda db_, mid, body: gmail.ReplyTarget(
+            to="dani@example.com", subject="Re: נושא 1", thread_id="th-1"
+        ),
+    )
+    monkeypatch.setattr(gmail, "archive", lambda db_, ids: list(ids))
+    with SessionLocal() as fresh:
+        gmail.remember_prepared(
+            fresh,
+            "gid-1",
+            now(),
+            replies=[gmail.ReplyOption(label="מאשר", text="בסדר")],
+            thread_id="th-1",
+        )
+    assert client.post("/api/emails/gid-1/reply", json={"body": "בסדר"}).status_code == 200
+    with SessionLocal() as fresh:
+        assert gmail.prepared_for(fresh, "gid-1") is None
+
+
+def test_mail_content_is_stored_only_in_the_drafts_table(db, connected, monkeypatch, no_models):
+    """⚠️⚠️ **ההבטחה צומצמה במדויק, ולא בוטלה** (26.11.2026).
+
+    עד עכשיו היא הייתה גורפת — "תוכן המיילים אינו נשמר בשרת" — והמשתמש
+    הכריע להחליף אותה כדי שהניסוחים ישרדו פריסה. מה שנשאר אסור: תוכן
+    מייל **בכל עמודה אחרת**. הבדיקה עוברת על כל העמודות הטקסטואליות
+    בכל הטבלאות, ולכן טבלה חדשה שתישמור תוכן תיתפס כאן.
+
+    ⚠️ אם היא נשברת, צריך לעדכן את ``frontend/public/privacy.html``
+    ואת ``terms.html`` — הם מוגשים ב-/privacy וב-/terms, וגוגל מצביעה
+    עליהם.
+    """
+    from app.bot import reminders
+
+    secret = "סודי לגמרי"
+    monkeypatch.setattr(gmail, "fetch_full", lambda db_, mid: full(1, body=secret))
+    monkeypatch.setattr(
+        gmail, "task_draft", lambda m: gmail.TaskDraft(secret, "", secret)
+    )
+    monkeypatch.setattr(
+        gmail, "reply_suggestions", lambda m, block="": [gmail.ReplyOption("מאשר", secret)]
+    )
+    monkeypatch.setattr(reminders, "_prepare_hours", lambda: {7})
+    triaged_as(monkeypatch, [mail(1)])
+    at_seven = now().astimezone(IL).replace(hour=7, minute=0)
+    reminders.prepare_drafts(db, moment=at_seven)
+
+    db.expire_all()
+    with SessionLocal() as raw:
+        columns = raw.execute(
+            text(
+                "SELECT table_name, column_name FROM information_schema.columns"
+                " WHERE table_schema = 'public'"
+                " AND data_type IN ('text', 'character varying')"
+            )
+        ).all()
+        assert columns, "לא נמצאו עמודות לבדוק — הבדיקה חייבת לכסות משהו"
+        found_in_drafts = 0
+        for table, column in columns:
+            hits = raw.execute(
+                text(f'SELECT count(*) FROM "{table}" WHERE "{column}" LIKE :needle'),
+                {"needle": f"%{secret}%"},
+            ).scalar_one()
+            if table == "email_drafts" and column in ("replies_json", "task_json"):
+                found_in_drafts += hits
+                continue
+            assert hits == 0, f"תוכן מייל נשמר ב-{table}.{column}"
+        # ⚠️ ולא בדיקה ריקה: התוכן באמת נשמר, ובמקום היחיד שמותר לו
+        assert found_in_drafts == 2
+
+
+def test_the_drafts_table_is_not_readable_by_the_bot():
+    """⚠️⚠️ מה שבמסד נמצא במרחק שורה אחת מהמודל.
+
+    הבוט כותב ``SELECT`` והקוד מריץ אותו כ-``assistant_ro`` על שש
+    טבלאות בלבד. טיוטה היא טקסט שאדם חיצוני השפיע עליו, ולכן היא
+    אינה אחת מהן — והיא גם לא ב-``SCHEMA_DOC``, שהוא מה שהמודל רואה.
+    """
+    from pathlib import Path
+
+    from app import queries
+
+    assert "email_drafts" not in queries.SCHEMA_DOC
+    root = Path(__file__).resolve().parents[1]
+    grants = (root / "alembic" / "versions" / "0009_bot_queries.py").read_text(
+        encoding="utf-8"
+    )
+    assert "email_drafts" not in grants

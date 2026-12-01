@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from .. import gauth, gmail
 from ..models import BotMessage
-from .actions import Outcome
+from .actions import WHATSAPP, Outcome
 from .intent import Intent
 
 log = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ NOT_YET = (
 )
 
 
-def email_not_yet(db: Session, intent: Intent) -> Outcome:
+def email_not_yet(db: Session, intent: Intent, channel: str = WHATSAPP) -> Outcome:
     """פעולה על מייל שטרם נבנתה. עונה בכוונה בלי להבטיח מתי."""
     return Outcome(NOT_YET)
 
@@ -144,7 +144,7 @@ def _hint(count: int) -> str:
 # --- סיכום לפי בקשה ---
 
 
-def list_emails(db: Session, intent: Intent) -> Outcome:
+def list_emails(db: Session, intent: Intent, channel: str = WHATSAPP) -> Outcome:
     """"מה נכנס היום" — מה שלא נקרא בלשונית "ראשי", אחרי סינון.
 
     שלוש ההכרעות של המשתמש מיושמות כאן: רק מה שלא נקרא, ‏Haiku כותב את
@@ -201,7 +201,7 @@ def list_emails(db: Session, intent: Intent) -> Outcome:
 # --- חיפוש ---
 
 
-def search_emails(db: Session, intent: Intent) -> Outcome:
+def search_emails(db: Session, intent: Intent, channel: str = WHATSAPP) -> Outcome:
     """"מה כתב לי דני" — על כל התיבה, בלי סינון ובלי לשונית.
 
     ‏⚠️ אין כאן ``triage``: בחיפוש המשתמש כבר אמר מה הוא מחפש, וסינון
@@ -241,7 +241,7 @@ def search_emails(db: Session, intent: Intent) -> Outcome:
 # --- מייל מלא ---
 
 
-def _resolve(db: Session, number: int) -> str | None:
+def _resolve(db: Session, number: int, channel: str = WHATSAPP) -> str | None:
     """מתרגם מספר לרשימת המיילים האחרונה שהבוט שלח.
 
     אותו דפוס של ``_resolve_by_number`` למשימות, ובכוונה: המשתמש לא אמור
@@ -249,7 +249,7 @@ def _resolve(db: Session, number: int) -> str | None:
     """
     row = db.scalars(
         select(BotMessage)
-        .where(BotMessage.listed_email_ids.is_not(None))
+        .where(BotMessage.listed_email_ids.is_not(None), BotMessage.channel == channel)
         .order_by(BotMessage.id.desc())
         .limit(1)
     ).first()
@@ -262,6 +262,13 @@ def _resolve(db: Session, number: int) -> str | None:
 
 
 def _render(mail: gmail.EmailFull) -> str:
+    """כותרת מהקוד, ותקציר מהמודל.
+
+    ⚠️ **הוכרע 23.11.2026: הבוט אינו מדפיס את מלל המייל.** הטריאז' עבר
+    למסך בדשבורד, ותפקיד הבוט כאן הוא לומר מה יש במייל — בייחוד מחוץ
+    לרשת אלחוטית, שבה המסך חסום. הכותרת, הקבצים והתאריך נבנים **בקוד**
+    ולא על ידי מודל, ולכן הם לא יכולים להשתנות בגלל טקסט שבתוך המייל.
+    """
     head = [
         f"מאת: {mail.sender()}",
         f"נושא: {mail.subject}",
@@ -269,19 +276,33 @@ def _render(mail: gmail.EmailFull) -> str:
     ]
     if mail.attachments:
         # שמות בלבד. הקבצים עצמם אינם מורדים ואינם נשמרים
-        head.append("מצורף: " + ", ".join(mail.attachments[:5]))
-    body = mail.body.strip() or "(המייל ריק)"
-    text = "\n".join(head) + "\n\n" + body
-    if mail.quoted_removed:
-        text += "\n\n— (ההיסטוריה המצוטטת הושמטה)"
-    return text
+        head.append("מצורף: " + ", ".join(one.name for one in mail.attachments[:5]))
+
+    if not mail.body.strip():
+        return "\n".join(head) + "\n\n(המייל ריק)"
+
+    try:
+        return "\n".join(head) + "\n\n" + gmail.summarize(mail)
+    except gmail.SummaryFailed as exc:
+        # ⚠️ נפילה מבוקרת: שורות פתיחה חסומות באורך, ולא המייל המלא.
+        # להציג כלום היה גרוע יותר, ולהציג הכול היה חזרה להתנהגות
+        # שהוכרע לבטל
+        log.warning("תקצור המייל נכשל: %s", exc)
+        opening = mail.body.strip()[: gmail.FALLBACK_CHARS].strip()
+        return (
+            "\n".join(head)
+            + "\n\nלא הצלחתי לתקצר. אלה השורות הראשונות:\n"
+            + opening
+        )
 
 
-def show_email(db: Session, intent: Intent) -> Outcome:
-    """"תראה לי את כל מייל 2" — המייל המלא, בלי ההיסטוריה המצוטטת.
+def show_email(db: Session, intent: Intent, channel: str = WHATSAPP) -> Outcome:
+    """"תראה לי את מייל 2" — **תקציר** של המייל, ולא המלל שלו.
 
-    ‏⚠️ שום מודל אינו מופעל בדרך. המייל עובר מגוגל לוואטסאפ דרך הקוד
-    בלבד, וזו ההגנה החזקה מפני טקסט שנראה כהוראה בתוך מייל.
+    ‏⚠️ **שונה ב-23.11.2026.** עד אז הוא הדפיס את המייל המלא, וזו הייתה
+    תכונת אבטחה: שום מודל לא נגע בתוכן. ההכרעה העבירה את הטריאז' למסך
+    והשאירה לבוט תקציר, ולכן התוכן כן מגיע למודל — מוגן באותו דפוס של
+    הסינון, ומתועד ב-``gmail.summarize``.
     """
     blocked = _ready(db)
     if blocked:
@@ -289,7 +310,7 @@ def show_email(db: Session, intent: Intent) -> Outcome:
 
     message_id: str | None = None
     if intent.task_number:
-        message_id = _resolve(db, intent.task_number)
+        message_id = _resolve(db, intent.task_number, channel)
         if message_id is None:
             return Outcome(
                 'לא מצאתי מייל במספר הזה. אפשר לבקש "מה נכנס היום" ולנסות שוב.'

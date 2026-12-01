@@ -34,8 +34,9 @@ export interface Project {
 
 export type Priority = "today" | "tomorrow" | "week" | "later";
 
-// מאיפה המשימה הגיעה. email ו-claude שמורים לאינטגרציות הבאות
-export type TaskSource = "whatsapp" | "dashboard" | "email" | "claude" | "meeting-agent";
+// מאיפה המשימה הגיעה. ⚠️ `screen` הוא הצ'אט שבמסך הוואטסאפ — אותו בוט
+// ואותן פעולות, רק לא מהטלפון; `dashboard` הוא מה שנוצר בטופס
+export type TaskSource = "whatsapp" | "screen" | "dashboard" | "email" | "claude" | "meeting-agent";
 
 export interface Task {
   id: number;
@@ -64,6 +65,9 @@ export const PRIORITY_LABELS: Record<Priority, string> = {
 // אייקון בלבד בשורת המשימה. השם המלא יושב ב-title, ונקרא במרחף ובקורא מסך
 export const SOURCE_ICONS: Record<TaskSource, string> = {
   whatsapp: "💬",
+  // ⚠️ אייקון משלו ולא זה של וואטסאפ: אחרת אי אפשר לדעת מאיפה היא הגיעה,
+  // וזה בדיוק מה שהשדה נועד לענות עליו
+  screen: "🗨️",
   dashboard: "🖥️",
   email: "✉️",
   claude: "✨",
@@ -73,6 +77,7 @@ export const SOURCE_ICONS: Record<TaskSource, string> = {
 
 export const SOURCE_LABELS: Record<TaskSource, string> = {
   whatsapp: "מוואטסאפ",
+  screen: "מהצ׳אט במסך",
   dashboard: "נוצרה מהמערכת",
   email: "מהמייל",
   claude: "מקלוד",
@@ -180,6 +185,15 @@ export interface MailItem {
   has_attachments: boolean;
   // כמה הודעות בשרשור שהשורה מייצגת. 1 = מייל בודד
   thread_count: number;
+  // ⚠️ מחכה לתשובה בכתב. שונה מ-important: חשבונית חשובה, אבל עונים
+  // עליה בתשלום ולא במילים
+  needs_reply: boolean;
+  // ⚠️⚠️ מה שקובע את הרובריקה «דורש מענה», והוא **עובדה ולא מודל**:
+  // ההודעה האחרונה בשרשור אינה ממני. needs_reply שלמעלה נקרא מכותרת
+  // ומ-snippet, וסימן מייל אחד מתוך 23 מול התיבה האמיתית
+  awaiting: boolean;
+  // ⚠️ יש ניסוחים מוכנים במסד, כלומר הלחיצה תהיה מיידית
+  draft_ready: boolean;
   // ⚠️ כל ההודעות של השרשור שבדואר הנכנס. זה מה שנשלח לארכוב,
   // ולא id לבדו — אחרת הודעה ישנה נשארת והשורה חוזרת ברענון
   thread_ids: string[];
@@ -190,8 +204,23 @@ export interface MailList {
   items: MailItem[];
   important: number;
   other: number;
+  // כמה ברובריקה «דורש מענה». ⚠️ נספר בשרת, כדי שהמונה בלשונית לא
+  // ייפרד ממה שהלשונית מציגה
+  awaiting: number;
   // נגענו בתקרת השליפה, וייתכן שיש עוד מיילים בטווח
   truncated: boolean;
+}
+
+/**
+ * קובץ מצורף אחד.
+ * ⚠️ `id` הוא המזהה של גוגל, והוא מה שמאפשר להוריד — לא רק להציג שם.
+ * ⚠️ תמונה מוטבעת בחתימה מסוננת בשרת ואינה מגיעה לכאן.
+ */
+export interface EmailAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
 }
 
 /** המייל המלא לקריאה. ⚠️ `body` הוא טקסט ולא HTML, ומוצג כטקסט */
@@ -204,7 +233,7 @@ export interface MailBody {
   subject: string;
   received_at: string;
   body: string;
-  attachments: string[];
+  attachments: EmailAttachment[];
   // האם נחתכה היסטוריה מצוטטת. נאמר למשתמש, כדי שידע שיש עוד
   quoted_removed: boolean;
 }
@@ -233,6 +262,8 @@ export interface ReplyDraft {
   to: string;
   subject: string;
   options: ReplyOption[];
+  // מתי ההצעות הוכנו, כשהוכנו מראש. null = נוסחו עכשיו
+  prepared_at: string | null;
 }
 
 export interface ReplySent {
@@ -240,4 +271,146 @@ export interface ReplySent {
   subject: string;
   // ⚠️ השליחה הצליחה גם אם זה false. את המייל אי אפשר להחזיר
   archived: boolean;
+}
+
+/* --- מסך היומן (4ב-4). ⚠️ קריאה בלבד: אין כאן טיפוס קלט אחד --- */
+
+/**
+ * התצוגות שהמסך מציע, כמו ביומן גוגל.
+ * ⚠️ אינן נשלחות לשרת — השרת מקבל `start` ו-`days`, והמרת התצוגה לטווח
+ * נעשית כאן. שבוע שאינו השבוע הזה אינו "scope", ולכן אין מה לשלוח.
+ */
+export type CalendarView = "day" | "week" | "schedule";
+
+export const CALENDAR_VIEW_LABELS: Record<CalendarView, string> = {
+  day: "יום",
+  week: "שבוע",
+  schedule: "לוח זמנים",
+};
+
+/** יומן אחד שנקרא, למקרא ולצביעה. ⚠️ הצבע נקבע לפי `id` ולא לפי השם */
+export interface CalendarRef {
+  id: string;
+  name: string;
+  primary: boolean;
+  /** ⚠️ מותר לכתוב ליומן הזה. חדר הישיבות והחגים הם reader */
+  writable: boolean;
+}
+
+/**
+ * אירוע אחד בלוח.
+ * ⚠️ אינו נשמר בשום מקום: נקרא מגוגל ברגע הבקשה, מוצג, ונזרק.
+ * ⚠️ אין כאן שום שדה שמודל כתב — שעה וכותרת הן עובדות מהיומן.
+ */
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  calendar: string;
+  calendar_id: string;
+  // ⚠️ שם היומן מוצג רק כשזה false. אירוע משפחתי או חג שנראה כמו
+  // פגישת עבודה מרוקן את ההכרעה לקרוא גם אותם
+  from_primary: boolean;
+  // ⚠️ אירוע של כל היום אין לו שעה: `day` מלא ו-`start` ריק
+  all_day: boolean;
+  start: string | null;
+  end: string | null;
+  day: string | null;
+  location: string;
+  attendees: string[];
+  description: string;
+  /** ⚠️ מופע של פגישה חוזרת. כמעט כל הפגישות ביומן האמיתי כאלה */
+  recurring: boolean;
+  /** חתימת הגרסה, חוזרת לשרת בעדכון כדי לא לדרוס שינוי של מישהו אחר */
+  etag: string;
+}
+
+export interface CalendarData {
+  start: string;
+  days: number;
+  // ⚠️ נקבע בשרת, בשעון ישראל. דפדפן באזור זמן אחר היה מדגיש את
+  // העמודה הלא נכונה
+  today: string;
+  calendars: CalendarRef[];
+  events: CalendarEvent[];
+}
+
+/** לקוח עם כתובת מייל, לבורר המשתתפים. ⚠️ לא אנשי הקשר של גוגל */
+export interface CalendarPerson {
+  name: string;
+  email: string;
+}
+
+/**
+ * מה שטופס הפגישה מחזיק בזמן עריכה.
+ * ⚠️ `id` ריק פירושו פגישה חדשה, ולא עריכה של קיימת.
+ */
+export interface EventDraft {
+  id: string;
+  title: string;
+  day: string;
+  from: string;
+  to: string;
+  calendar_id: string;
+  location: string;
+  description: string;
+  attendees: string[];
+  /** ⚠️ מופע של סדרה: הטופס חייב לשאול "הפגישה הזאת או כל הסדרה" */
+  recurring: boolean;
+  etag: string;
+}
+
+/* --- מסך הוואטסאפ: הבוט בדשבורד --- */
+
+/**
+ * הערוץ שבו ההודעה נכתבה.
+ * ⚠️ **כל שורה מסומנת.** ההיסטוריה היא של שני הערוצים יחד — זה כל
+ * הרעיון של שיקוף — ובלי הסימון המשתמש רואה רשימה ממוספרת שהוצגה
+ * בוואטסאפ בתוך המסך, ומניח שהמספרים שם תקפים גם כאן.
+ */
+export type BotChannel = "whatsapp" | "screen";
+
+/** משימה שהוצגה בתשובה, מאחורי כפתור "סיימתי" */
+export interface BotListedTask {
+  number: number;
+  id: number;
+  title: string;
+  status: string;
+}
+
+export interface BotMessage {
+  id: number;
+  channel: BotChannel;
+  /** הודעה שהמערכת יזמה (תזכורת, סיכום, התראה, תדריך) ולא המשתמש */
+  initiated: boolean;
+  body: string | null;
+  reply: string | null;
+  intent: string | null;
+  error: string | null;
+  created_at: string;
+  handled_at: string | null;
+  tasks: BotListedTask[];
+  emails: string[];
+  pending: string | null;
+}
+
+export interface BotHistory {
+  messages: BotMessage[];
+  more: boolean;
+}
+
+export interface BotStatus {
+  state: string;
+  raw: string;
+  phone: string;
+  message: string;
+}
+
+export interface BotPending {
+  id: number;
+  channel: BotChannel;
+  created_at: string;
+  question: string;
+  summary: string;
+  kind: string;
+  executable: boolean;
 }

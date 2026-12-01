@@ -76,7 +76,7 @@
 | `backend/app/auth.py` | `require_user` — אימות עוגיית הסשן |
 | `backend/app/routers/tasks.py`, `clients.py` | `dependencies=[Depends(require_user)]` ברמת הראוטר |
 | `backend/app/models.py` | `Task`, `Client`, `client_family_links` |
-| `backend/alembic/versions/` | המיגרציה הבאה היא `0014` |
+| `backend/alembic/versions/` | המיגרציה שנוספה היא `0020` |
 | `backend/app/config.py` | PostgreSQL. החלפת אילוץ נעשית ב-`drop_constraint` + `create_check_constraint`, כמו ב-`0008` |
 
 **האימות היום הוא עוגיית סשן מסוג HttpOnly** מהתחברות בטלפון, ואין בהגדרות

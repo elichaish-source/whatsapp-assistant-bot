@@ -751,7 +751,9 @@ pre {
 /* כפתור הארכוב בשורה: בקצה, ולא נדחס לתוך הטקסט */
 .mail-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 2px 14px;
   margin-top: 2px;
 }
 
@@ -814,7 +816,9 @@ pre {
 /* ⚠️ כפתור הארכוב רק במכשירים עם עכבר. בנייד מארכבים בהחלקה, ובלי זה
    הכפתור תופס מקום בכל שורה בשביל פעולה שיש לה כבר תנועה */
 @media (hover: none) {
-  .mail-actions {
+  /* ⚠️ רק הארכוב מוסתר במגע, כי שם מארכבים בהחלקה. המענה וההפיכה
+     למשימה נשארים — אין להם תנועה מקבילה, והמשתמש ביקש אותם על המסך */
+  .mail-archive-btn {
     display: none;
   }
 }
@@ -856,4 +860,557 @@ pre {
    שזה לא עוד שלב בעריכה אלא הרגע שאחריו אין חזרה */
 .reply-confirm {
   border-color: var(--primary);
+}
+
+/* ⚠️ "דורש מענה" אינו "חשוב": חשבונית חשובה, אבל עונים עליה בתשלום */
+.pill.needs-reply {
+  background: var(--selected);
+  font-weight: 600;
+}
+
+/* ⚠️ נבדל מ-needs-reply בכוונה: זה אומר "מהיר", ולא "חשוב".
+   מסגרת ולא מילוי, כי שתי גלולות מלאות באותה שורה מתחרות זו בזו.
+   ⚠️ --primary מוגדר מחדש במצב כהה, ולכן זה קריא בשני המצבים */
+.pill.draft-ready {
+  background: transparent;
+  border: 1px solid var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+/* --- מסך היומן (4ב-4). ⚠️ קריאה בלבד: אין כאן שום סגנון של פעולה --- */
+
+/* ששת צבעי היומנים. ⚠️ **הצבע נקבע לפי מזהה היומן ולא לפי שמו**,
+   והסדר שהשרת מחזיר קבוע (הראשי קודם, ואז לפי שם) — ולכן אותו יומן
+   מקבל אותו צבע בכל טעינה */
+:root {
+  --cal-ink: #ffffff;
+  --cal-c0: #0f766e;
+  --cal-c1: #b45309;
+  --cal-c2: #6d28d9;
+  --cal-c3: #0369a1;
+  --cal-c4: #be123c;
+  --cal-c5: #4d7c0f;
+  /* רקע עמודת היום. ⚠️ רקע ולא מסגרת: מסגרת על עמודה שלמה נראית כמו
+     גבול של טבלה ולא כמו הדגשה */
+  --cal-today-bg: #ecfdf5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* ⚠️ במצב כהה הצבעים מתבהרים והטקסט מתכהה. גוון כהה עם טקסט לבן
+       נעלם לגמרי על רקע כהה */
+    --cal-ink: #0b1118;
+    --cal-c0: #2dd4bf;
+    --cal-c1: #fbbf24;
+    --cal-c2: #c4b5fd;
+    --cal-c3: #7dd3fc;
+    --cal-c4: #fda4af;
+    --cal-c5: #bef264;
+    --cal-today-bg: #14312c;
+  }
+}
+
+.cal-range {
+  align-self: center;
+  font-weight: 600;
+  margin-inline: 4px;
+}
+
+/* ⚠️ הגלילה האופקית היא של העוטף ולא של הדף. בנייד הלוח רחב מהמסך,
+   ובלי זה כל הדשבורד היה נגלל הצידה */
+.cal-grid-wrap {
+  overflow-x: auto;
+}
+
+.cal-grid {
+  display: grid;
+  /* טור השעות בגודל קבוע, והימים מתחלקים שווה בשווה. ⚠️ ‏96px הוא
+     המינימום שבו כותרת פגישה עוד נקראת — מתחתיו הלוח גולל */
+  grid-template-columns: 54px repeat(var(--cal-days), minmax(96px, 1fr));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  min-width: 100%;
+}
+
+.cal-corner,
+.cal-head {
+  border-bottom: 1px solid var(--border);
+}
+
+.cal-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 4px;
+  line-height: 1.25;
+  border-inline-start: 1px solid var(--border);
+}
+
+.cal-head.on {
+  color: var(--when-today);
+  font-weight: 700;
+  background: var(--cal-today-bg);
+}
+
+.cal-head-name {
+  font-size: 0.86rem;
+}
+
+.cal-head-date {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.cal-head.on .cal-head-date {
+  color: inherit;
+}
+
+/* ⚠️ פס "כל היום" נפרד מהלוח, כי לאירוע כזה אין שעה. למקם אותו
+   ב-00:00 היה מציג חג בראש העמודה כאילו הוא פגישה בחצות */
+.cal-allday-label {
+  font-size: 0.72rem;
+  color: var(--muted);
+  padding: 6px;
+  text-align: center;
+  border-bottom: 1px solid var(--border);
+}
+
+.cal-allday {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  min-height: 30px;
+  border-inline-start: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+/* ⚠️ ``min-height: 0`` מבטל את כלל ה-44 פיקסלים של הנייד. הוא נכתב
+   לכפתורי פעולה, וכאן הוא היה הופך כל חג לריבוע ענק */
+.cal-chip,
+.cal-event {
+  min-height: 0;
+  border: none;
+  border-radius: 6px;
+  text-align: start;
+  overflow: hidden;
+  cursor: pointer;
+  font-size: 0.75rem;
+  line-height: 1.25;
+  padding: 2px 6px;
+}
+
+.cal-chip {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cal-hours {
+  display: flex;
+  flex-direction: column;
+}
+
+.cal-hour {
+  flex: 1;
+  position: relative;
+}
+
+/* התווית בראש השעה שלה. ⚠️ בלי היסט שלילי, אחרת 07:00 נחתך למעלה */
+.cal-hour span {
+  position: absolute;
+  top: 2px;
+  inset-inline-end: 6px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.cal-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-inline-start: 1px solid var(--border);
+}
+
+.cal-col.on {
+  background: var(--cal-today-bg);
+}
+
+.cal-slot {
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+
+.cal-slot:first-child {
+  border-top: none;
+}
+
+.cal-event {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  /* מסגרת בצבע הרקע, כדי ששתי פגישות צמודות לא ייראו כגוש אחד */
+  outline: 1px solid var(--surface);
+}
+
+.cal-event-time {
+  font-size: 0.68rem;
+  opacity: 0.85;
+}
+
+.cal-event-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* קו "עכשיו". ⚠️ ``pointer-events: none`` כדי שלא יחסום לחיצה על
+   פגישה שהוא עובר עליה */
+.cal-now {
+  position: absolute;
+  inset-inline: 0;
+  height: 2px;
+  background: var(--when-today);
+  z-index: 2;
+  pointer-events: none;
+}
+
+/* --- לוח זמנים: רשימה מקובצת לפי יום --- */
+
+.cal-day-head {
+  font-size: 1rem;
+  margin: 16px 0 8px;
+}
+
+.cal-day-head.on {
+  color: var(--when-today);
+}
+
+.cal-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.cal-dot {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.cal-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 96px;
+}
+
+.cal-title {
+  font-weight: 600;
+}
+
+/* הפרטים נדחקים לקצה השורה, ובמסך צר יורדים לשורה משלהם */
+.cal-extra {
+  margin-inline-start: auto;
+}
+
+.cal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 14px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.cal-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cal-chip.c0,
+.cal-event.c0 {
+  background: var(--cal-c0);
+  color: var(--cal-ink);
+}
+.cal-chip.c1,
+.cal-event.c1 {
+  background: var(--cal-c1);
+  color: var(--cal-ink);
+}
+.cal-chip.c2,
+.cal-event.c2 {
+  background: var(--cal-c2);
+  color: var(--cal-ink);
+}
+.cal-chip.c3,
+.cal-event.c3 {
+  background: var(--cal-c3);
+  color: var(--cal-ink);
+}
+.cal-chip.c4,
+.cal-event.c4 {
+  background: var(--cal-c4);
+  color: var(--cal-ink);
+}
+.cal-chip.c5,
+.cal-event.c5 {
+  background: var(--cal-c5);
+  color: var(--cal-ink);
+}
+
+.cal-dot.c0 {
+  background: var(--cal-c0);
+}
+.cal-dot.c1 {
+  background: var(--cal-c1);
+}
+.cal-dot.c2 {
+  background: var(--cal-c2);
+}
+.cal-dot.c3 {
+  background: var(--cal-c3);
+}
+.cal-dot.c4 {
+  background: var(--cal-c4);
+}
+.cal-dot.c5 {
+  background: var(--cal-c5);
+}
+
+@media (max-width: 720px) {
+  /* בנייד השורה נושאת שעה וכותרת, והפרטים יורדים מתחתיהן */
+  .cal-extra {
+    margin-inline-start: 0;
+    flex-basis: 100%;
+  }
+  .cal-time {
+    min-width: 84px;
+  }
+}
+
+/* --- מסך היומן: יצירה, גרירה ושינוי (26.11.2026) --- */
+
+/* שורת כפתורים או שדות, אופקית, שנשברת במסך צר */
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.details.form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.9rem;
+}
+
+.details.form .row > label {
+  flex: 1 1 120px;
+}
+
+label.inline {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px;
+}
+
+label.inline input {
+  width: auto;
+}
+
+.field-label {
+  font-size: 0.9rem;
+}
+
+.guests {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.85rem;
+  background: var(--card);
+  cursor: pointer;
+}
+
+fieldset.scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.plain-list {
+  margin: 0;
+  padding-inline-start: 18px;
+}
+
+.pre-line {
+  white-space: pre-wrap;
+}
+
+/* אזהרה לפני פעולה שאי אפשר לבטל. ⚠️ צבע ולא רק טקסט: שליחת הזמנה
+   היא הפעולה היחידה כאן שאין לה חזרה */
+.warn {
+  background: var(--warn-bg, #fff7e6);
+  border: 1px solid var(--warn-border, #f0c36d);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.9rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .warn {
+    background: #3a2f12;
+    border-color: #7a6324;
+  }
+}
+
+.cal-toast {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+/* ⚠️ `touch-action: none` הוא תנאי לגרירה במגע: בלעדיו הדפדפן גולל
+   את העמוד במקום להזיז את הפגישה */
+.cal-event.movable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.cal-event.dragging {
+  opacity: 0.6;
+  cursor: grabbing;
+}
+
+/* משבצת ריקה שאפשר ללחוץ עליה כדי לקבוע פגישה */
+.cal-col .cal-slot {
+  cursor: cell;
+}
+
+/* --- מסך הוואטסאפ: הבוט בדשבורד --- */
+
+/* מצב החיבור. ⚠️ צבע ולא רק טקסט: כשוואטסאפ מנתקת את השרת התזכורות
+   נפסקות בשקט, וזאת השורה היחידה שאומרת את זה */
+.wa-status {
+  border-inline-start: 4px solid var(--border);
+}
+
+.wa-status.connected {
+  border-inline-start-color: #2e9e5b;
+}
+
+.wa-status.scan,
+.wa-status.starting {
+  border-inline-start-color: #d79a2b;
+}
+
+.wa-status.failed,
+.wa-status.unreachable {
+  border-inline-start-color: #c0392b;
+}
+
+.wa-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 8px 2px;
+}
+
+.wa-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wa-bubble {
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+/* מה שהמשתמש כתב — מיושר לצד ההתחלה, כמו בוואטסאפ מימין לשמאל */
+.wa-bubble.mine {
+  align-self: flex-start;
+  background: var(--pill);
+}
+
+.wa-bubble.bot {
+  align-self: flex-end;
+}
+
+/* הודעה שהמערכת יזמה. ⚠️ נראית אחרת, כי היא יצאה גם בוואטסאפ ולא
+   נכתבה בתשובה לכלום */
+.wa-bubble.bot.initiated {
+  border-style: dashed;
+}
+
+.wa-meta {
+  margin-top: 4px;
+  font-size: 0.75rem;
+  opacity: 0.7;
+}
+
+/* הרשימה שהבוט החזיר, ככפתורים ולא כמספרים */
+.wa-items {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wa-items li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wa-compose {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  margin-top: 10px;
+}
+
+.wa-compose textarea {
+  flex: 1;
+  resize: vertical;
+  font: inherit;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+}
+
+@media (prefers-color-scheme: dark) {
+  .wa-bubble.mine {
+    background: #1e3346;
+  }
 }

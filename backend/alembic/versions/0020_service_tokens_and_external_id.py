@@ -21,19 +21,19 @@
 כותב לפיו שאילתות, הוא אינו נגזר מהמודלים, ו-``tasks`` היא אחת משש
 הטבלאות שבו. גם ``LABELS["source"]`` קיבל את הערך החדש בעברית.
 
-Revision ID: 0014
-Revises: 0013
+Revision ID: 0020
+Revises: 0019
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0014"
-down_revision = "0013"
+revision = "0020"
+down_revision = "0019"
 branch_labels = None
 depends_on = None
 
-OLD_SOURCES = ("whatsapp", "dashboard", "email", "claude")
+OLD_SOURCES = ("whatsapp", "dashboard", "email", "claude", "screen")
 NEW_SOURCES = (*OLD_SOURCES, "meeting-agent")
 
 

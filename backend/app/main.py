@@ -9,6 +9,7 @@ from .config import get_settings
 from .routers import (
     auth,
     bot,
+    calendar,
     clients,
     emails,
     google,
@@ -18,6 +19,7 @@ from .routers import (
     recurrences,
     service,
     tasks,
+    whatsapp,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -47,7 +49,19 @@ app = FastAPI(
 )
 
 for module in (
-    auth, lookups, clients, projects, tasks, recurrences, memory, google, emails, bot, service
+    auth,
+    lookups,
+    clients,
+    projects,
+    tasks,
+    recurrences,
+    memory,
+    google,
+    emails,
+    calendar,
+    bot,
+    whatsapp,
+    service,
 ):
     app.include_router(module.router)
 

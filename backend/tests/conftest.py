@@ -26,7 +26,11 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from app import notify, waha  # noqa: E402
-from app.db import SessionLocal, engine  # noqa: E402
+from app.db import Base, SessionLocal, engine  # noqa: E402
+
+# ⚠️ הייבוא נחוץ כדי ש-``Base.metadata`` יכיר את כל הטבלאות לפני
+# שהניקוי נגזר ממנו
+from app import models  # noqa: E402,F401
 from app.main import app  # noqa: E402
 
 OWNER = "972501234567"
@@ -40,17 +44,30 @@ def migrated():
     command.upgrade(cfg, "head")
 
 
+# ⚠️⚠️ **רשימות הייחוס שהמיגרציה זורעת, ושחייבות לשרוד את הניקוי.**
+# המשפחות, התחומים וסוגי המשימה נזרעים פעם אחת במיגרציה, ובדיקות
+# שלמות מסתמכות עליהם (``test_data.py::test_seeded_lists``).
+SEEDED = {"alembic_version", "client_families", "domains", "task_types"}
+
+
 @pytest.fixture(autouse=True)
 def clean_db():
+    """⚠️⚠️ **מה שמתנקה נגזר מהמודלים, ומה שנשאר כתוב במפורש.**
+
+    עד 26.11.2026 הכיוון היה הפוך — רשימת הטבלאות לניקוי נכתבה ביד —
+    ו-``email_drafts``, טבלה חדשה שהקוד שלה **מבצע commit**, לא נוקתה
+    בין בדיקות. שתים-עשרה בדיקות נפלו, ו⚠️ **השגיאות לא רמזו על זה
+    כלל:** הן נראו כאילו ההכנה רצה פעמיים, כי שורה מבדיקה קודמת
+    הייתה עדיין שם. בכיוון הזה טבלה חדשה מתנקה מעצמה, ומה שצריך
+    לשרוד נאמר בשמו.
+    """
+    tables = ", ".join(
+        f'"{table.name}"'
+        for table in Base.metadata.sorted_tables
+        if table.name not in SEEDED
+    )
     with engine.begin() as conn:
-        conn.execute(
-            text(
-                "TRUNCATE bot_messages, observations, memory_facts, tasks, recurrences, projects,"
-                " client_family_links, clients,"
-                " login_codes, auth_sessions, service_tokens, google_credentials"
-                " RESTART IDENTITY CASCADE"
-            )
-        )
+        conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
 
 
 @pytest.fixture(autouse=True)

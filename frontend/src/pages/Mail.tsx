@@ -18,12 +18,17 @@ import {
   type TaskDraft,
 } from "../types";
 
-/** לשוניות הסינון. פותחים על "חשוב" — זה הסינון שהמשתמש ביקש לראות ראשון */
-type Tab = "important" | "other" | "all";
+/**
+ * לשוניות הסינון.
+ *
+ * ⚠️⚠️ **פותחים על "דורש מענה"** (26.11.2026): זו הרובריקה שבה יש מה
+ * לעשות, ולא רק מה לקרוא. "חשוב" נשארה מיד אחריה.
+ */
+type Tab = "awaiting" | "important" | "other" | "all";
 
 export default function Mail() {
   const [scope, setScope] = useState<MailScope>("week");
-  const [tab, setTab] = useState<Tab>("important");
+  const [tab, setTab] = useState<Tab>("awaiting");
   const [list, setList] = useState<MailList | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -195,24 +200,41 @@ export default function Mail() {
     await archive(rows);
   };
 
-  const items = (list?.items ?? []).filter(
-    (item) => tab === "all" || (tab === "important" ? item.important : !item.important),
-  );
+  const items = (list?.items ?? []).filter((item) => {
+    if (tab === "all") return true;
+    if (tab === "awaiting") return item.awaiting;
+    return tab === "important" ? item.important : !item.important;
+  });
 
   const counts: Record<Tab, number> = {
+    awaiting: list?.awaiting ?? 0,
     important: list?.important ?? 0,
     other: list?.other ?? 0,
     all: (list?.important ?? 0) + (list?.other ?? 0),
   };
-  const TAB_LABELS: Record<Tab, string> = { important: "חשוב", other: "לא חשוב", all: "הכול" };
+  const TAB_LABELS: Record<Tab, string> = {
+    awaiting: "דורש מענה",
+    important: "חשוב",
+    other: "לא חשוב",
+    all: "הכול",
+  };
 
   return (
     <div>
       <h1>מיילים</h1>
       <p className="muted">
-        כל הדואר הנכנס בטווח הזמן — גם מה שנקרא וגם כל הלשוניות — מסודר לפי חשוב ולא חשוב, שורה
-        לכל שרשור. הסיווג נעשה על הכותרות בלבד, ואפשר לפתוח כל מייל לקריאה. ⚠️ שום תוכן מייל אינו
-        נשמר: הוא נקרא מגוגל ברגע שאתה מבקש אותו.
+        כל הדואר הנכנס בטווח הזמן — גם מה שנקרא וגם כל הלשוניות — שורה לכל שרשור, ואפשר לפתוח כל
+        מייל לקריאה.{" "}
+        {tab === "awaiting" ? (
+          <>
+            «דורש מענה» הוא <strong>עובדה ולא ניחוש</strong>: מייל חשוב שההודעה האחרונה בשרשור שלו
+            אינה ממך. מי שמסומן «ניסוחים מוכנים» ייפתח מיד, בלי המתנה.
+          </>
+        ) : (
+          "הסיווג לחשוב ולא חשוב נעשה על הכותרות בלבד."
+        )}{" "}
+        ⚠️ גוף המייל אינו נשמר בשרת — הוא נקרא מגוגל בכל בקשה. מה שכן נשמר הוא הניסוחים שהוכנו
+        מראש, והם נמחקים אחרי 30 יום.
       </p>
 
       {/* חלון הזמן. נפרד מלשוניות הסינון, כי הוא מה שנשלף מגוגל ולא מה שמסונן */}
@@ -241,7 +263,7 @@ export default function Mail() {
 
       {/* הסינון עצמו. הרשימה כבר ביד, ולכן מעבר בין לשוניות אינו פונה לגוגל */}
       <div className="when-tabs" role="tablist" aria-label="סינון">
-        {(["important", "other", "all"] as Tab[]).map((t) => (
+        {(["awaiting", "important", "other", "all"] as Tab[]).map((t) => (
           <button
             key={t}
             role="tab"
@@ -298,10 +320,14 @@ export default function Mail() {
       ) : loading && !list ? (
         <div className="card muted">טוען מיילים…</div>
       ) : items.length === 0 ? (
+        /* ⚠️ הרובריקה הריקה היא המצב הטוב, ולכן היא אומרת את זה ולא
+           "אין כאן מיילים" — אחרת נראה כאילו משהו לא עבד */
         <div className="card muted">
           {counts.all === 0
             ? `אין מיילים בדואר הנכנס ב${MAIL_SCOPE_LABELS[scope]}.`
-            : `אין כאן מיילים. יש ${counts.all} בסך הכול — אפשר לעבור ללשונית אחרת.`}
+            : tab === "awaiting"
+              ? `אף מייל לא מחכה לתשובה ממך ב${MAIL_SCOPE_LABELS[scope]}. יש ${counts.all} מיילים בטווח.`
+              : `אין כאן מיילים. יש ${counts.all} בסך הכול — אפשר לעבור ללשונית אחרת.`}
         </div>
       ) : (
         <>
@@ -318,6 +344,8 @@ export default function Mail() {
                 busy={busy === item.id}
                 onOpen={() => read(item)}
                 onArchive={() => archive([item])}
+                onTask={() => toTask(item)}
+                onReply={() => reply(item)}
               />
             ))}
           </ul>
@@ -342,9 +370,23 @@ export default function Mail() {
             <p className="muted">טוען את המייל…</p>
           ) : (
             <div className="details">
+              {/* ⚠️ קישור הורדה ולא רק שם: שם קובץ לבדו אינו "להראות
+                  קבצים מצורפים" — צריך לפתוח אותו. ⚠️ `download` כדי
+                  שהדפדפן ישמור במקום לנווט, ו-`rel="noreferrer"` כרגיל */}
               {open.attachments.length > 0 && (
-                <div className="muted">
-                  📎 {open.attachments.join(" · ")}
+                <div className="chips">
+                  {open.attachments.map((file) => (
+                    <a
+                      key={file.id || file.name}
+                      className="chip"
+                      href={`/api/emails/${encodeURIComponent(open.id)}/attachments/${encodeURIComponent(file.id)}`}
+                      download={file.name}
+                      rel="noreferrer"
+                    >
+                      📎 {file.name}
+                      {file.size > 0 && ` · ${Math.max(1, Math.round(file.size / 1024))}KB`}
+                    </a>
+                  ))}
                 </div>
               )}
               {/* ⚠️ טקסט, לא HTML. מייל הוא מה שאדם אחר כתב, ו-dangerouslySetInnerHTML

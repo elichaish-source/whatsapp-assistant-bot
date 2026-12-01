@@ -11,6 +11,8 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -21,7 +23,7 @@ from .db import Base
 # (פרויקט נפרד) שדוחף לכאן את המשימות שאליחי קיבל על עצמו בפגישת לקוח.
 # זרם נפרד ולא ``claude`` כללי, כדי שאפשר יהיה לדעת מה הסוכן יצר, לספור,
 # ולנקות אחריו טעות בלי לפגוע במשימות אחרות
-TASK_SOURCES = ("whatsapp", "dashboard", "email", "claude", "meeting-agent")
+TASK_SOURCES = ("whatsapp", "screen", "dashboard", "email", "claude", "meeting-agent")
 
 client_family_links = Table(
     "client_family_links",
@@ -115,6 +117,9 @@ class Task(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("status IN ('open', 'done')", name="task_status"),
         CheckConstraint("priority IN ('today', 'tomorrow', 'week', 'later')", name="task_priority"),
+        # ⚠️ ``screen`` הוא הצ'אט שבמסך הוואטסאפ, ולא הדשבורד: המשימה
+        # נוצרה מתוך שיחה עם הבוט, רק לא מהטלפון. ``dashboard`` נשאר
+        # מה שנוצר בטופס
         CheckConstraint(
             "source IN (" + ", ".join(f"'{s}'" for s in TASK_SOURCES) + ")", name="task_source"
         ),
@@ -180,10 +185,30 @@ class BotMessage(Base):
     """
 
     __tablename__ = "bot_messages"
+    __table_args__ = (
+        CheckConstraint("channel IN ('whatsapp', 'screen')", name="bot_message_channel"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    # מזהה ההודעה של וואטסאפ, כפי שהוא מגיע ב-payload.id
+    # מזהה ההודעה של וואטסאפ, כפי שהוא מגיע ב-payload.id. להודעה שנכתבה
+    # במסך אין מזהה כזה, ולכן נכתב מזהה מלאכותי עם תחילית — העמודה
+    # נשארת ייחודית, וזה מה שמונע טיפול כפול באותה הודעה
     wa_message_id: Mapped[str] = mapped_column(String(200), unique=True, nullable=False)
+    # ‏whatsapp או screen. ⚠️⚠️ **המספור והאישור נפתרים מול ההודעה
+    # הקודמת של אותו ערוץ בלבד.** בלי זה הודעה שנכתבה במסך הופכת
+    # ל"הקודמת", ו"סיימתי 2" שהוקלד בוואטסאפ סוגר את המשימה הלא נכונה
+    channel: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="whatsapp", default="whatsapp"
+    )
+    # הודעה שהמערכת יזמה: תזכורת, סיכום, התראה או תדריך. ⚠️ כל פותר
+    # שמחפש את "ההודעה הקודמת" מדלג עליה — תזכורת שנחתה בין "למחוק?"
+    # לבין "כן" הייתה מבטלת את האישור
+    initiated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false(), default=False
+    )
+    # מתי המשתמש סימן שההתראה טופלה. ⚠️ סימון מפורש שלו, לא ניחוש של
+    # המערכת: בלעדיו "התראות שלא טופלו" אינה יכולה להבדיל בין נשלח לפתוח
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     body: Mapped[str | None] = mapped_column(Text)
     intent: Mapped[str | None] = mapped_column(String(40))
     reply: Mapped[str | None] = mapped_column(Text)
@@ -396,5 +421,96 @@ class GoogleCredential(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="connected", nullable=False)
     last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # ⚠️⚠️ **שתי החותמות האלה אינן נקראות יותר** (26.11.2026). הן מנעו
+    # הכנה כפולה בזמן שהטיוטות חיו בזיכרון התהליך — ובדיוק הן גם מה
+    # שמנע הכנה **מחדש** אחרי פריסה, לנצח. מאז ``email_drafts``
+    # (מיגרציה 0019) השורה עצמה היא הזיכרון, והיא שורדת פריסה.
+    # ⚠️ העמודות נשארות כדי לא למחוק נתון במיגרציה בלי צורך
+    last_prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_reply_prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # ⚠️ באיזה יום כבר יצא הסיכום. בלעדיו הוא היה יוצא בכל סבב של
+    # הלולאה באותה שעה, כלומר פעמיים בדקה במשך שעה
+    last_digest_on: Mapped[date | None] = mapped_column(Date)
     # מתי יצאה ההודעה על הניתוק. קיים כדי שלא תצא שוב בכל סבב של הלולאה
     disconnected_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class EmailAlert(Base):
+    """על מה הבוט כבר התריע (שלב 4-6).
+
+    ⚠️⚠️ **בלי זה הבוט היה מתריע על אותו שרשור כל יום, לנצח.** התראה
+    שחוזרת היא רעש, והמשתמש מפסיק לקרוא אותה.
+
+    ⚠️ **מזהים בלבד ולא תוכן** — כמו ``listed_email_ids``.
+    """
+
+    __tablename__ = "email_alerts"
+    __table_args__ = (
+        CheckConstraint("kind IN ('waiting', 'silent')", name="email_alert_kind"),
+        UniqueConstraint("thread_id", "kind", name="email_alert_once"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    # ‏waiting = מישהו מחכה לתשובה ממך; silent = מישהו לא ענה לך
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    alerted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EventBrief(Base):
+    """על איזו פגישה הבוט כבר תדרך (שלב 4ב-3).
+
+    ⚠️⚠️ **בלי זה התדריך היה יוצא בכל סבב** באותן 45 דקות שלפני
+    הפגישה — תשע הודעות על פגישה אחת. אותו שיקול של ``EmailAlert``.
+
+    ⚠️ **מזהה אירוע בלבד ולא תוכן** — תוכן היומן אינו משוקף למסד.
+    """
+
+    __tablename__ = "event_briefs"
+    __table_args__ = (UniqueConstraint("event_id", name="event_brief_once"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    briefed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EmailDraft(Base):
+    """מה שהוכן מראש למייל אחד: פסק דין «דורש מענה», וטיוטות (שלב 4-7).
+
+    ⚠️⚠️ **זו הטבלה היחידה בפרויקט ששומרת תוכן שנגזר ממייל.** עד
+    26.11.2026 ההבטחה הייתה גורפת — «תוכן המיילים אינו נשמר בשרת» —
+    והמשתמש הכריע במפורש להחליף אותה, אחרי שהוצגו לו החלופה (הכנה
+    מחדש אחרי כל פריסה, בכמה סנטים) והמחיר: הניסוחים נכנסים גם
+    לגיבוי היומי, שאינו מוצפן. ⚠️ **שני דפי המדיניות עודכנו בהתאם**,
+    ו-``purge_drafts`` מוחק לפי גיל.
+
+    ⚠️ **הטבלה אינה בהרשאות הקריאה של הבוט** (``assistant_ro``,
+    מיגרציה 0009) ואינה ב-``SCHEMA_DOC``: מה שבמסד נמצא במרחק שורה
+    אחת מהמודל, וטיוטה היא טקסט שאדם חיצוני השפיע עליו.
+
+    ⚠️⚠️ **והיא גם הזיכרון שמונע הכנה כפולה.** עד כה המטמון היה
+    בזיכרון התהליך וחותמת במסד מנעה הכנה מחדש — ולכן **פריסה מחקה את
+    הטיוטות ושום דבר לא הכין אותן שוב, לנצח.** השורה כאן היא גם מה
+    שמוכן וגם ההוכחה שכבר שולם עליו.
+    """
+
+    __tablename__ = "email_drafts"
+    __table_args__ = (UniqueConstraint("message_id", name="email_draft_once"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    # פסק הדין מהגוף: האם המייל מחכה לתשובה בכתב. ⚠️ **זה מה שחוסם את
+    # המודל היקר** — בלעדיו היינו מנסחים תשובה גם לחשבונית
+    needs_reply: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # שלוש ההצעות, כ-JSON. ⚠️ תוכן שנגזר מהמייל
+    replies_json: Mapped[str | None] = mapped_column(Text)
+    prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # טיוטת המשימה (כותרת, תאריך, תקציר). ⚠️ גם היא תוכן שנגזר מהמייל
+    task_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

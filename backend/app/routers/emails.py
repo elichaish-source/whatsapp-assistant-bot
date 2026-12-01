@@ -19,7 +19,9 @@
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -28,6 +30,7 @@ from ..auth import require_user
 from ..db import get_db
 from ..models import Client
 from ..schemas import (
+    EmailAttachmentOut,
     EmailBodyOut,
     EmailIdsIn,
     EmailIdsOut,
@@ -88,6 +91,20 @@ def list_emails(
         log.warning("שליפת הרשימה למסך נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
+    # ⚠️⚠️ **הרובריקה נקבעת מעובדה ולא מהמודל:** ההודעה האחרונה בשרשור
+    # אינה ממני. ``needs_reply`` של המודל רץ על כותרת ועל snippet,
+    # וסימן מייל אחד מתוך 23 מול התיבה האמיתית — רובריקה שנבנית עליו
+    # הייתה ריקה כמעט לגמרי.
+    # ⚠️ **רק על החשובים**, כי זו קריאת רשת לכל שרשור: מייל שהסינון
+    # דחה אינו ממתין לתשובה שלי במובן שמעניין אותי
+    try:
+        pending = gmail.pending_on_you(db, [one.email for one in triaged if one.relevant])
+    except (gmail.GmailError, gauth.GoogleError, gauth.GoogleDisconnected) as exc:
+        # ⚠️ הרובריקה היא תוספת ולא הרשימה. כשל שלה לא מפיל את המסך
+        log.warning("זיהוי «דורש מענה» נכשל: %s", exc)
+        pending = set()
+    ready = gmail.ready_drafts(db, [one.email.id for one in triaged])
+
     items = [
         EmailItemOut(
             id=item.email.id,
@@ -102,6 +119,9 @@ def list_emails(
             unread=item.email.unread,
             has_attachments=item.email.has_attachments,
             thread_count=item.email.thread_count,
+            needs_reply=item.needs_reply,
+            awaiting=item.email.id in pending,
+            draft_ready=item.email.id in ready,
             thread_ids=item.email.thread_ids or [item.email.id],
         )
         for item in triaged
@@ -112,6 +132,7 @@ def list_emails(
         items=items,
         important=important,
         other=len(items) - important,
+        awaiting=sum(1 for item in items if item.awaiting),
         # נגענו בתקרה, ולכן ייתכן שיש עוד מיילים בטווח שלא נשלפו.
         # ⚠️ נספרות **הודעות ולא שורות**: הרשימה מכווצת לשרשורים, ולכן
         # ‏100 הודעות עשויות לחזור כ-80 שורות, ו-``len(found)`` היה
@@ -179,11 +200,17 @@ def reply_draft(message_id: str, db: Session = Depends(get_db)) -> ReplyDraftOut
         log.warning("הכנת תשובה נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
-    options = gmail.reply_suggestions(mail, memory.build_block(db))
+    # ⚠️ מוכן מראש אם הסבב הגיע אליו. אחרת מכינים עכשיו, כמו קודם
+    ready = gmail.prepared_for(db, message_id)
+    if ready and ready.replies:
+        options, prepared_at = ready.replies, ready.prepared_at
+    else:
+        options, prepared_at = gmail.reply_suggestions(mail, memory.build_block(db)), None
     return ReplyDraftOut(
         to=target.to,
         subject=target.subject,
         options=[ReplyOptionOut(label=item.label, text=item.text) for item in options],
+        prepared_at=prepared_at,
     )
 
 
@@ -208,6 +235,12 @@ def send_reply(message_id: str, payload: ReplyIn, db: Session = Depends(get_db))
     except (gmail.GmailError, gauth.GoogleError) as exc:
         log.warning("שליחת התשובה נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
+
+    # ⚠️⚠️ **מרגע שעניתי, השרשור חייב לצאת מהרובריקה.** בלי זה הוא היה
+    # נשאר שם עד שהמטמון פג, ועם ניסוחים מוכנים לתשובה שכבר נשלחה —
+    # כלומר לא רק מיותר אלא מטעה. וגם: תוכן שאין בו צורך אינו נשמר
+    gmail.forget_tail(target.thread_id or message_id)
+    gmail.forget_draft(db, message_id=message_id, thread_id=target.thread_id)
 
     archived = False
     try:
@@ -238,7 +271,9 @@ def task_draft(message_id: str, db: Session = Depends(get_db)) -> TaskDraftOut:
         log.warning("שליפת מייל לטיוטת משימה נכשלה: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
 
-    draft = gmail.task_draft(mail)
+    # ⚠️ מוכן מראש אם הלולאה הספיקה. אחרת מכינים עכשיו, כמו קודם
+    ready = gmail.prepared_for(db, message_id)
+    draft = ready.task if ready and ready.task else gmail.task_draft(mail)
     sender = mail.sender_email.strip().lower()
     client_id = None
     if sender:
@@ -287,6 +322,45 @@ def read_email(message_id: str, db: Session = Depends(get_db)) -> EmailBodyOut:
         subject=mail.subject,
         received_at=mail.received_at,
         body=mail.body,
-        attachments=mail.attachments,
+        attachments=[
+            EmailAttachmentOut(id=one.id, name=one.name, mime=one.mime, size=one.size)
+            for one in mail.attachments
+        ],
         quoted_removed=mail.quoted_removed,
+    )
+
+
+@router.get("/{message_id}/attachments/{attachment_id}")
+def download_attachment(
+    message_id: str, attachment_id: str, db: Session = Depends(get_db)
+) -> Response:
+    """מוריד קובץ מצורף.
+
+    ⚠️⚠️ **שם הקובץ נקרא מהמייל ולא מהכתובת.** בקשה אינה יכולה להכתיב
+    שם, ולכן אי אפשר להזריק דרכה כותרת תגובה. ⚠️ **והשם מנוקה מקו נטוי
+    ומתווי שורה** — בדואר אמיתי נמצא קובץ בשם ``/TempLogo/7017900_3.jpg``,
+    כלומר שם עם נתיב בתוכו, וזה לא תיאורטי.
+
+    ⚠️ **שום בייט אינו נשמר**: נמשך מגוגל, עובר לדפדפן, ונזרק.
+    """
+    _require_connection(db)
+    try:
+        found, raw = gmail.fetch_attachment(db, message_id, attachment_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "הקובץ המצורף לא נמצא במייל") from exc
+    except gauth.GoogleDisconnected as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, DISCONNECTED) from exc
+    except (gmail.GmailError, gauth.GoogleError) as exc:
+        log.warning("הורדת קובץ מצורף נכשלה: %s", exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, UNAVAILABLE) from exc
+
+    safe = found.name.replace("\\", "/").split("/")[-1].replace("\r", "").replace("\n", "")
+    return Response(
+        content=raw,
+        media_type=found.mime or "application/octet-stream",
+        headers={
+            # ⚠️ ``filename*`` עם קידוד UTF-8, כי שמות הקבצים כאן בעברית
+            # ("קבלה_על_תרומה_752.pdf") ו-``filename`` לבדו שובר אותם
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe, safe='')}"
+        },
     )

@@ -18,7 +18,8 @@ from .. import gauth, gmail, memory, notify, recurring, timeframe, waha
 from ..auth import aware, now
 from ..config import get_settings
 from ..db import SessionLocal
-from ..models import Task
+from ..models import EmailAlert, Task
+from . import briefs, outbox
 from .actions import describe, now_local, to_local
 
 log = logging.getLogger(__name__)
@@ -92,7 +93,11 @@ def send_due_reminders(db: Session, moment: datetime | None = None) -> int:
         if not stale and phone:
             text = reminder_text(db, task, moment)
             try:
-                waha.send_text(phone, text)
+                # ⚠️ המפתח כולל את הרגע, כי הנדנוד שולח על אותה משימה
+                # שוב מחר — ושתי התזכורות הן שתי הודעות ביומן
+                outbox.send(
+                    phone, text, outbox.REMINDER, f"task-{task.id}-{moment:%Y%m%d%H%M}"
+                )
                 sent += 1
                 # מתי יצאה תזכורת, כדי שאפשר יהיה ללמוד מתי היא עובדת
                 memory.observe(
@@ -152,9 +157,24 @@ def _tick() -> None:
             log.exception("בדיקת החיבור לגוגל נכשלה")
             db.rollback()
         try:
-            warm_mail_screen(db)
-        except Exception:  # noqa: BLE001 - חימום הוא נוחות, לא תלות
-            log.exception("חימום מסך המיילים נכשל")
+            # ⚠️ שליפה אחת מגוגל לשניהם: החימום מחזיר את השורות
+            # המסווגות, וההכנה רוכבת עליהן. בלי זה ההכנה הייתה שולפת
+            # את התיבה בכל טיק, כלומר פעמיים בדקה
+            triaged = warm_mail_screen(db)
+            if triaged:
+                prepare_drafts(db, triaged)
+        except Exception:  # noqa: BLE001 - חימום והכנה הם נוחות, לא תלות
+            log.exception("חימום המסך או הכנת הטיוטות נכשלו")
+            db.rollback()
+        try:
+            send_mail_digest(db)
+        except Exception:  # noqa: BLE001 - הסיכום הוא נוחות, לא תלות
+            log.exception("סיכום המיילים נכשל")
+            db.rollback()
+        try:
+            brief_before_meetings(db)
+        except Exception:  # noqa: BLE001 - התדריך הוא נוחות, לא תלות
+            log.exception("התדריך לפני פגישה נכשל")
             db.rollback()
     finally:
         db.close()
@@ -173,7 +193,7 @@ WARM_SCOPE = "week"
 _warmed_at: datetime | None = None
 
 
-def warm_mail_screen(db: Session, moment: datetime | None = None) -> bool:
+def warm_mail_screen(db: Session, moment: datetime | None = None) -> list | None:
     """מסווג מראש את הדואר הנכנס, כדי שהמסך ייפתח מהר.
 
     ‏**למה זה נחוץ:** נמדד מול התיבה האמיתית ב-24.11.2026 — הסיווג הוא
@@ -187,26 +207,28 @@ def warm_mail_screen(db: Session, moment: datetime | None = None) -> bool:
     ה-API (‏uvicorn אחד, בלי ``--workers``). אם מישהו יוסיף תהליכי עבודה,
     החימום יחמם מטמון של תהליך אחד בלבד והמסך יישאר איטי.
 
-    מחזיר True אם הסבב הזה באמת חימם.
+    ⚠️ **מחזיר את השורות המסווגות, ולא רק True.** הלולאה מעבירה אותן
+    ל-``prepare_drafts``, כדי שהשליפה מגוגל והסיווג יקרו **פעם אחת**
+    ויגישו לשניהם. ‏None פירושו "לא רץ הפעם".
     """
     global _warmed_at
     moment = moment or now()
     if _warmed_at is not None and moment - _warmed_at < WARM_EVERY:
-        return False
+        return None
 
     cred = gauth.get_credential(db)
     if cred is None or cred.status != "connected":
-        return False
+        return None
 
     # מסומן לפני העבודה ולא אחריה: אם הסיווג ייכשל, אין טעם לנסות שוב
     # בעוד שלושים שניות ולשרוף קריאות
     _warmed_at = moment
     found = gmail.list_screen(db, WARM_SCOPE)
     if not found:
-        return False
-    gmail.triage(found, gmail.client_addresses(db))
+        return []
+    triaged = gmail.triage(found, gmail.client_addresses(db))
     log.info("מסך המיילים חומם: %d שורות", len(found))
-    return True
+    return triaged
 
 
 def reset_warm_clock() -> None:
@@ -223,3 +245,294 @@ def watch_google(db: Session, moment: datetime | None = None) -> bool:
     """
     cred = gauth.check(db, moment or now())
     return bool(cred) and gauth.announce_disconnect(db, cred)
+
+
+# --- הכנת טיוטות מראש (הוכרע 24.11.2026) ---
+
+
+def _prepare_hours() -> set[int]:
+    """השעות שבהן מוכנות טיוטות מענה, מתוך ההגדרות."""
+    found = set()
+    for part in get_settings().reply_prepare_hours.split(","):
+        part = part.strip()
+        if part.isdigit() and 0 <= int(part) <= 23:
+            found.add(int(part))
+    return found
+
+
+# כמה מיילים מקבלים עבודה בסבב אחד. ⚠️ **תקרה ולא "הכול"** — אותו
+# שיקול של ``ALERT_PER_RUN``: סבב אחד לא ייצר עשרות קריאות, והשאר
+# נתפסים בסבב הבא. הלולאה חוזרת כל 20 דקות, ולכן זה משהה ולא מוותר
+PREPARE_PER_RUN = 5
+
+
+def rubric(db: Session, triaged: list) -> list:
+    """המיילים שברובריקה «דורש מענה»: חשובים שההודעה האחרונה אינה ממני.
+
+    ⚠️⚠️ **עובדה ולא מודל** (הוכרע 26.11.2026). הסיווג שרץ על כותרת
+    ו-snippet סימן ``needs_reply`` על מייל אחד מתוך 23 מול התיבה
+    האמיתית, ורובריקה שנבנית עליו ריקה כמעט לגמרי.
+    """
+    important = [item.email for item in triaged if item.relevant]
+    pending = gmail.pending_on_you(db, important)
+    return [item for item in important if item.id in pending]
+
+
+def prepare_drafts(
+    db: Session, triaged: list | None = None, moment: datetime | None = None
+) -> tuple[int, int]:
+    """מכין מראש טיוטת משימה, פסק דין «דורש מענה», וניסוחי מענה.
+
+    ⚠️⚠️ **"טיוטה אחת לכל מייל, אי פעם" — זה מה שמגביל את העלות, והוא
+    נאכף עכשיו בשורה במסד ולא בחותמת זמן.** עד 26.11.2026 המטמון היה
+    בזיכרון התהליך והחותמת במסד: כל פריסה מחקה את מה שהוכן, והחותמת
+    — ששרדה — דאגה שזה לא יוכן שוב לנצח. מול התיבה האמיתית נמדדה
+    **טיוטת מענה אחת ב-24 שעות**. השורה ב-``email_drafts`` היא גם מה
+    שמוכן וגם ההוכחה ששולם עליו, ולכן אין צורך בחותמת ואין נזק מפריסה.
+
+    ⚠️ **המענה יקר בהרבה** (‏Opus עם גוף המייל מול Haiku, פי חמישים),
+    ולכן הוא מוכן רק בשעות שנקבעו ורק למי שפסק הדין מהגוף אישר.
+
+    ⚠️ **זו נוחות ולא תלות:** כשאין ניסוח מוכן, הלחיצה מכינה אותו בזמן
+    אמת בדיוק כמו קודם.
+
+    מחזיר (טיוטות משימה שהוכנו, טיוטות מענה שהוכנו).
+    """
+    moment = moment or now()
+    cred = gauth.get_credential(db)
+    if cred is None or cred.status != "connected":
+        return 0, 0
+
+    # ⚠️ השורות מגיעות מהחימום ולא נשלפות שוב. בגרסה הראשונה ההכנה
+    # שלפה מגוגל בעצמה, ומכיוון שהיא רצה בכל טיק (כל 30 שניות) זו
+    # הייתה שליפה מלאה מהתיבה פעמיים בדקה
+    if triaged is None:
+        rows = gmail.list_screen(db, WARM_SCOPE)
+        if not rows:
+            return 0, 0
+        triaged = gmail.triage(rows, gmail.client_addresses(db))
+    if not triaged:
+        return 0, 0
+
+    tasks_made = 0
+    for item in [one.email for one in triaged if one.relevant]:
+        if tasks_made >= PREPARE_PER_RUN:
+            break
+        ready = gmail.prepared_for(db, item.id)
+        if ready and ready.task:
+            continue
+        try:
+            mail = gmail.fetch_full(db, item.id)
+            gmail.remember_prepared(
+                db,
+                item.id,
+                moment,
+                task=gmail.task_draft(mail),
+                thread_id=item.thread_id,
+            )
+            tasks_made += 1
+        except Exception:  # noqa: BLE001 - הכנה היא נוחות
+            log.warning("הכנת טיוטת משימה ל-%s נכשלה", item.id)
+
+    # פסק הדין מהגוף, לרובריקה בלבד. ⚠️ **זה מה שחוסם את המודל היקר**
+    waiting = rubric(db, triaged)
+    checked = 0
+    for item in waiting:
+        if checked >= PREPARE_PER_RUN:
+            break
+        ready = gmail.prepared_for(db, item.id)
+        if ready and ready.needs_reply is not None:
+            continue
+        try:
+            mail = gmail.fetch_full(db, item.id)
+            gmail.remember_verdict(
+                db, item.id, item.thread_id, gmail.needs_reply_verdict(mail), moment
+            )
+            checked += 1
+        except Exception:  # noqa: BLE001 - הכנה היא נוחות
+            log.warning("פסק הדין ל-%s נכשל", item.id)
+
+    replies_made = 0
+    if moment.astimezone(gmail.local_tz()).hour in _prepare_hours():
+        block = memory.build_block(db)
+        for item in waiting:
+            if replies_made >= PREPARE_PER_RUN:
+                break
+            ready = gmail.prepared_for(db, item.id)
+            if ready is None or not ready.needs_reply or ready.replies:
+                continue
+            try:
+                mail = gmail.fetch_full(db, item.id)
+                options = gmail.reply_suggestions(mail, block)
+                if options:
+                    gmail.remember_prepared(
+                        db, item.id, moment, replies=options, thread_id=item.thread_id
+                    )
+                    replies_made += 1
+            except Exception:  # noqa: BLE001 - הכנה היא נוחות
+                log.warning("הכנת טיוטת מענה ל-%s נכשלה", item.id)
+
+    # ⚠️ מה ששמור בשרת מוגבל בגיל, וזה חלק מההכרעה לשמור במסד
+    gmail.purge_drafts(db, moment)
+    if tasks_made or checked or replies_made:
+        log.info(
+            "הוכנו מראש: %d משימות, %d פסקי דין, %d מענים",
+            tasks_made,
+            checked,
+            replies_made,
+        )
+    return tasks_made, replies_made
+
+
+# --- סיכום והתראות מיילים (שלב 4-6) ---
+#
+# ⚠️⚠️ **הבוט מצטמצם.** הוכרע 23.11.2026: הטריאז' עבר למסך, ומה שנשאר
+# לבוט הוא התראות, סיכומי מספרים, ותשובות לשאלות שנשאלו. לכן הסיכום
+# כאן הוא **מספרים בלבד, בלי נושא ובלי שולח** — מי שרוצה פירוט פותח
+# את המסך.
+#
+# ⚠️ **ההודעות האלה יוזמות, ולכן מגיעות בלי צליל** עד שהבוט יעבור
+# למספר וואטסאפ משלו: וואטסאפ אינה מתריעה על הודעה שאדם שולח לעצמו.
+# המשתמש בחר במודע לבנות בכל זאת (24.11.2026).
+
+
+def _digest_hour() -> int:
+    """השעה שבה יוצא הסיכום היומי."""
+    raw = str(get_settings().digest_hour).strip()
+    return int(raw) if raw.isdigit() and 0 <= int(raw) <= 23 else 7
+
+
+def digest_text(counts, waiting: list, silent: list) -> str:
+    """הסיכום כטקסט. ⚠️ **מספרים בלבד** — בלי נושא ובלי שולח."""
+    lines = [
+        "סיכום מיילים",
+        f"השבוע נכנסו {counts.week}",
+        f"היום {counts.today}, מהם {counts.important_today} שלא נקראו",
+    ]
+    if waiting:
+        lines.append(f"{len(waiting)} מחכים לתשובה ממך")
+    if silent:
+        lines.append(f"{len(silent)} לא ענו לך")
+    lines.append("הפירוט במסך המיילים.")
+    return "\n".join(lines)
+
+
+def alert_text(item, kind: str) -> str:
+    """התראה על שרשור אחד. ⚠️ שם וימים — בלי נושא ובלי תוכן."""
+    # מול התיבה האמיתית היה שרשור אחד שבו לא נמצאה כתובת לצד השני
+    who = item.who or "מישהו"
+    if kind == "waiting":
+        return f"{who} מחכה לתשובה ממך כבר {item.days} ימים."
+    return f"{who} לא ענה לך כבר {item.days} ימים."
+
+
+def _already_alerted(db: Session, thread_id: str, kind: str) -> bool:
+    return db.scalars(
+        select(EmailAlert.id).where(
+            EmailAlert.thread_id == thread_id, EmailAlert.kind == kind
+        )
+    ).first() is not None
+
+
+def send_mail_digest(db: Session, moment: datetime | None = None) -> int:
+    """הסיכום היומי וההתראות. מחזיר כמה הודעות יצאו.
+
+    ⚠️⚠️ **כל התראה יוצאת פעם אחת לכל שרשור**, לפי ``email_alerts``.
+    בלי זה הבוט היה מתריע על אותו שרשור כל יום לנצח — והתראה שחוזרת
+    היא רעש שמפסיקים לקרוא.
+
+    ⚠️ **זו נוחות ולא תלות:** כל כשל נבלע ואינו נוגע בתזכורות.
+    """
+    moment = moment or now()
+    cred = gauth.get_credential(db)
+    if cred is None or cred.status != "connected" or not cred.email:
+        return 0
+    if moment.astimezone(gmail.local_tz()).hour != _digest_hour():
+        return 0
+    # ⚠️ פעם ביום: החותמת מתקדמת מיד, כך שהסבב הבא באותה שעה מדלג
+    if cred.last_digest_on == moment.astimezone(gmail.local_tz()).date():
+        return 0
+    cred.last_digest_on = moment.astimezone(gmail.local_tz()).date()
+    db.commit()
+
+    phone = get_settings().owner_phone
+    if not phone:
+        return 0
+
+    me = cred.email
+    waiting = gmail.waiting_for_you(db, me)
+    silent = gmail.awaiting_reply(db, me)
+
+    sent = 0
+    text = gmail.inbox_counts(db)
+    try:
+        body = digest_text(text, waiting, silent)
+        outbox.send(phone, body, outbox.MAIL_DIGEST, f"{moment.date()}")
+        ring(body)
+        sent += 1
+    except waha.WahaError:
+        log.exception("שליחת סיכום המיילים נכשלה")
+
+    # ⚠️⚠️ ההתראות אחרי הסיכום, כל אחת פעם אחת, ועד תקרה לסבב.
+    # מול התיבה האמיתית נמצאו 22 שרשורים שאיש לא ענה בהם — וכולם היו
+    # יוצאים ברצף. מי שמקבל 22 הודעות קורא אפס מהן
+    budget = gmail.ALERT_PER_RUN
+    for kind, items in (("waiting", waiting), ("silent", silent)):
+        for item in items:
+            if budget <= 0:
+                break
+            if _already_alerted(db, item.thread_id, kind):
+                continue
+            try:
+                body = alert_text(item, kind)
+                outbox.send(phone, body, outbox.MAIL_ALERT, f"{kind}-{item.thread_id}")
+                ring(body)
+                sent += 1
+            except waha.WahaError:
+                log.exception("שליחת התראה על %s נכשלה", item.thread_id)
+                continue
+            budget -= 1
+            db.add(EmailAlert(thread_id=item.thread_id, kind=kind, alerted_at=moment))
+            db.commit()
+
+    log.info("סיכום המיילים נשלח: %d הודעות", sent)
+    return sent
+
+
+# --- התדריך לפני פגישה (שלב 4ב-3) ---
+
+# ⚠️⚠️ **השעון של התדריך.** הלולאה רצה כל 30 שניות, וכל מה שנתלה עליה
+# יורש את הקצב הזה — זה הלקח שנרשם ב-24.11, אחרי שהכנת הטיוטות שלפה את
+# כל התיבה מגוגל פעמיים בדקה. סריקת היומן כל חמש דקות מספיקה: החלון הוא
+# 45 דקות, ולכן פגישה נתפסת בוודאות, והתדריך יוצא 40–45 דקות לפניה.
+BRIEF_EVERY = timedelta(minutes=5)
+
+_briefed_at: datetime | None = None
+
+
+def brief_before_meetings(db: Session, moment: datetime | None = None) -> int:
+    """סורק את היומן ושולח תדריכים. מחזיר כמה יצאו.
+
+    ⚠️ **זו נוחות ולא תלות:** כל כשל נבלע ואינו נוגע בתזכורות.
+
+    ⚠️ **השעון מסומן לפני העבודה ולא אחריה.** אם השליפה מגוגל נכשלה,
+    אין טעם לנסות שוב בעוד שלושים שניות ולשרוף קריאות — אותו שיקול של
+    ``warm_mail_screen``.
+    """
+    global _briefed_at
+    moment = moment or now()
+    if _briefed_at is not None and moment - _briefed_at < BRIEF_EVERY:
+        return 0
+
+    cred = gauth.get_credential(db)
+    if cred is None or cred.status != "connected":
+        return 0
+
+    _briefed_at = moment
+    return briefs.send_briefs(db, moment, ring=ring)
+
+
+def reset_brief_clock() -> None:
+    """לבדיקות: מאפס את השעון כדי שהסריקה הבאה תרוץ."""
+    global _briefed_at
+    _briefed_at = None
