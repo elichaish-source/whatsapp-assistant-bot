@@ -47,6 +47,15 @@ db_sql() {
     psql -U assistant -d assistant -v ON_ERROR_STOP=1 -c "$1"
 }
 
+# ⚠️⚠️ **האבחון נשאל מתוך בסיס הבדיקות ולא מ-assistant.** עמודת
+# relname באה מ-pg_class, שהוא לכל בסיס נתונים בנפרד, ולכן אותה
+# שאילתה בדיוק מחזירה מ-assistant שורה עם שם טבלה **ריק** — כלומר
+# מחסירה בדיוק את הרמז. נמדד ב-2.12.2026 מול חסימה אמיתית.
+test_sql() {
+  docker exec -i whatsapp-assistant-bot-db-1 \
+    psql -U assistant -d "$DB" -v ON_ERROR_STOP=1 -c "$1"
+}
+
 # ⚠️⚠️ **שם הבסיס עטוף במרכאות, וקוד היציאה נבדק.** ב-2.12.2026 תג
 # עם מקף הפיל את שתי הפקודות (syntax error at or near "-") ו"TEST DB
 # READY" הודפס בכל זאת. ⚠️ **ועם תג שחוזר זה גרוע מכישלון רועש:**
@@ -71,10 +80,10 @@ watchdog() {
   touch "$MARK"
   echo
   echo "TIMEOUT: חלפו $LIMIT שניות. מה שרץ במסד ברגע הזה:"
-  db_sql "SELECT pid, state, wait_event_type, wait_event, left(query, 120) AS query
+  test_sql "SELECT pid, state, wait_event_type, wait_event, left(query, 120) AS query
           FROM pg_stat_activity WHERE datname = '$DB' ORDER BY pid" 2>&1
   echo "TIMEOUT: נעילות שהתבקשו ולא ניתנו:"
-  db_sql "SELECT l.pid, l.locktype, l.mode, c.relname, d.datname
+  test_sql "SELECT l.pid, l.locktype, l.mode, c.relname, d.datname
           FROM pg_locks l
           LEFT JOIN pg_class c ON c.oid = l.relation
           LEFT JOIN pg_database d ON d.oid = l.database
