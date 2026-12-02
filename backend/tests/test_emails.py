@@ -1092,7 +1092,14 @@ def test_the_prepared_draft_is_served_without_calling_the_model(
     from app.bot import reminders
 
     triaged_as(monkeypatch, [mail(1)])
-    reminders.prepare_drafts(db=SessionLocal())
+    # ⚠️ ב-``with``, ולא ``SessionLocal()`` חשוף. ``prepare_drafts`` מקבל את
+    # ה-session ולכן אינו סוגר אותו, וחיבור שנשאר פתוח נשאר
+    # ``idle in transaction`` ומחזיק ``AccessShareLock`` על ``email_drafts`` —
+    # ואז ה-``TRUNCATE`` של ``clean_db`` ממתין לנצח ל-``AccessExclusiveLock``.
+    # ⚠️⚠️ זה היה בלתי מזיק עד שהניקוי תוקן ב-1.12 להיגזר מהמודלים: קודם
+    # ``email_drafts`` לא הייתה ב-``TRUNCATE`` בכלל.
+    with SessionLocal() as fresh:
+        reminders.prepare_drafts(db=fresh)
     before = no_models["task"]
     assert client.get("/api/emails/gid-1/task-draft").status_code == 200
     assert no_models["task"] == before
