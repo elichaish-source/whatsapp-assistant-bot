@@ -248,6 +248,20 @@ def test_a_dry_run_changes_nothing(db):
     assert db.scalars(select(Client)).all() == []
 
 
+def test_a_dry_run_reports_the_same_counts_as_the_real_run(db):
+    """⚠️ ההרצה היבשה דיווחה "0 קישורים" דווקא כשכל 12 היו נקשרים.
+
+    הסיבה: ללקוח חדש אין אובייקט בהרצה יבשה, ולכן ספירת הקישורים דילגה
+    עליו. **סיכום שמדווח מספר שגוי גרוע מסיכום שלא קיים** — על פיו מחליטים
+    אם להריץ באמת. זו אותה מלכודת של ``resultSizeEstimate``.
+    """
+    from app import seed_yeadim_clients as seed
+
+    assert seed.seed(db, dry_run=True) == (len(seed.CLIENTS), len(seed.CLIENTS))
+    db.expire_all()
+    assert seed.seed(db, dry_run=False) == (len(seed.CLIENTS), len(seed.CLIENTS))
+
+
 def test_the_seed_names_match_the_agent_exactly():
     """⚠️ שומר על מה שאי אפשר לבדוק מכאן: שהרשימה לא השתנתה בלי כוונה.
 
