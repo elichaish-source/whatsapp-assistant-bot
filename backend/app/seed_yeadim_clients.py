@@ -70,7 +70,8 @@ def seed(db: Session, dry_run: bool) -> tuple[int, int]:
     created = linked = 0
     for name, note in CLIENTS:
         client = by_loose.get(loose(name))
-        if client is None:
+        is_new = client is None
+        if is_new:
             print(f"  + {name}")
             created += 1
             if not dry_run:
@@ -84,7 +85,11 @@ def seed(db: Session, dry_run: bool) -> tuple[int, int]:
         else:
             print(f"  = {name}  (id {client.id})")
 
-        if client is not None and family not in client.families:
+        # לקוח חדש ייקשר תמיד; קיים — רק אם אינו מקושר כבר.
+        # ⚠️ בהרצה יבשה אין אובייקט ללקוח חדש, ולכן הבדיקה הקודמת
+        # (``client is not None``) דילגה עליו — והסיכום דיווח "0 קישורים"
+        # דווקא בפעם שבה כל 12 היו נקשרים. ``is_new`` נגזר לפני היצירה.
+        if is_new or family not in client.families:
             linked += 1
             if not dry_run:
                 client.families.append(family)
