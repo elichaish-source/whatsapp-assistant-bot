@@ -39,7 +39,7 @@ echo "BRANCH=$BRANCH  NETWORK=$NET"
 echo "SRC=$SRC  DB=$DB  LIMIT=${LIMIT}s"
 
 rm -rf $SRC
-git clone -q --branch "$BRANCH" --depth 1 https://github.com/elichaish-source/whatsapp-assistant-bot.git $SRC || exit 1
+git clone -q --branch "$BRANCH" --depth 1 git@github.com:elichaish-source/whatsapp-assistant-bot.git $SRC || exit 1
 echo "CLONED $(cd $SRC && git log --oneline -1)"
 
 db_sql() {
